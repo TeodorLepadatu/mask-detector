@@ -1,0 +1,1284 @@
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{lmodern}
+\usepackage{microtype}
+\usepackage[margin=2.3cm]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{multirow}
+\usepackage{xcolor}
+\usepackage{caption}
+\usepackage{subcaption}
+\usepackage{enumitem}
+\usepackage[hidelinks]{hyperref}
+
+\graphicspath{{figures/}}
+\captionsetup{font=small,labelfont=bf}
+\setlist{itemsep=2pt,topsep=4pt}
+\newcommand{\code}[1]{\texttt{#1}}
+\newcommand{\best}[1]{\textbf{#1}}
+
+\title{Surgical Mask Detection from Speech\\[4pt]
+\large A four-model ensemble trained from scratch, adapted to the test audio\\
+(0.836 public test accuracy)}
+\author{Lepadatu Teodor}
+\date{December 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+The task is to decide, from a one-second speech recording, whether the speaker is wearing a
+surgical mask. No pretrained model and no additional data may be used. Over 16 submissions,
+the approach moved from a single convolutional network on log-mel spectrograms (0.757 public
+test accuracy) to an ensemble of four different networks, each trained from scratch with
+5-fold cross-validation on the 9000 labelled clips: a residual CNN on log-mel spectrograms, a
+CNN front-end followed by a transformer encoder, a SincNet that reads the raw waveform through
+learnable band-pass filters, and a SincNet with channel attention and attentive statistics
+pooling. All four share one training recipe: speaker- and channel-style augmentation, mixup,
+200 epochs with stochastic weight averaging (SWA), and test-time augmentation. The final
+submission (\code{submission16.csv}, \best{0.836}) additionally re-estimates every BatchNorm
+layer's statistics on the unlabelled test audio (AdaBN), which partly corrects for the test
+set's unseen speakers. This report describes the data processing and every model that was
+tried, the hyperparameters and how they were chosen, accuracy, precision, recall and F1 on the
+provided validation set, and the history of all attempts, including the unsuccessful ones.
+\end{abstract}
+
+\tableofcontents
+\newpage
+
+%=====================================================================================
+\section{Task, data and evaluation}
+%=====================================================================================
+
+\paragraph{Data.} Every clip is 16-bit mono PCM audio at 16~kHz. \code{train.txt} lists 8000
+labelled clips, \code{validation.txt} 1000 labelled clips and \code{test.txt} 3000 unlabelled
+clips. The label is 1 for \emph{mask} and 0 for \emph{no mask}; 51.2\% of the 9000 labelled
+clips are masked (52.8\% of \code{validation.txt}). The competition metric is accuracy.
+
+\paragraph{Rules.} Every weight of every model is initialised randomly and learned only from
+the 9000 labelled clips. No pretrained network, no external dataset and no audio library
+model is used. Even the mel filterbank, the STFT and the SincNet filterbank are written from
+scratch in NumPy and PyTorch. The unlabelled test audio is used only by AdaBN
+(Section~\ref{sec:adabn}), which reads no labels.
+
+\paragraph{Metrics.} Besides accuracy, this report gives precision, recall and F1 of the
+\emph{mask} class (the positive class), from the counts of true positives (TP), false
+positives (FP) and false negatives (FN):
+\begin{equation}
+  \text{precision} = \frac{TP}{TP + FP}, \qquad
+  \text{recall} = \frac{TP}{TP + FN}, \qquad
+  F_1 = \frac{2 \cdot \text{precision} \cdot \text{recall}}{\text{precision} + \text{recall}}.
+\end{equation}
+Models are also compared by \emph{log loss} (binary cross-entropy of the predicted
+probability), which rewards well-calibrated probabilities. This matters when probabilities of
+several models are averaged.
+
+\paragraph{Cross-validation protocol.} Tries 1--3 cross-validated on \code{train.txt} only.
+From try 4 on, \code{train.txt} and \code{validation.txt} are combined and split into 5
+stratified folds (\code{make\_folds}, seed 42), so each fold holds 1800 clips and has the same
+class balance. Every model from try 4 onwards uses the same folds; each notebook checks this
+against a saved checkpoint of an earlier try. For each fold, a model trains on the other 7200
+clips and predicts the 1800 clips it never saw. Concatenating those predictions gives an
+\emph{out-of-fold} (OOF) prediction for all 9000 clips. The OOF predictions of different
+models refer to the same clips, so they can be compared and combined directly. The 5 fold
+models are then averaged to predict the test set.
+
+\paragraph{How the validation set is scored.} The OOF predictions are stored in the order
+\code{train.txt}, then \code{validation.txt}. Rows 8001--9000 are therefore the 1000
+\code{validation.txt} clips, each predicted by the fold model that did \emph{not} train on it.
+These are the validation-set scores reported in Section~\ref{sec:validation}. Tries 6 and 10
+trained a single model on \code{train.txt} only, and score \code{validation.txt} directly.
+
+\paragraph{Why local scores overestimate the test score.} The OOF accuracy of the final
+ensemble is 0.931, while its public test accuracy is 0.836. In try 4 this gap was measured
+with \emph{adversarial validation}: a classifier trained on simple spectrogram statistics to
+tell two splits apart.
+\begin{itemize}
+  \item train vs.\ validation: AUC 0.54, so the two come from the same distribution;
+  \item train vs.\ test: AUC 0.96 (0.89 after per-clip normalisation), so the test set most
+  likely contains \emph{different speakers} and recording conditions;
+  \item test clips have less energy above about 4~kHz. That shift correlates (0.61) with the
+  acoustic effect of a mask, which is why every model predicts more masks on test (55--65\%)
+  than there are in the labels (51\%).
+\end{itemize}
+Two consequences shaped the whole project. First, held-out scores measure seen speakers and
+can only rank methods, not predict the test score. Second, most design choices aim at
+robustness to new speakers and channels: augmentation that changes voice and microphone
+characteristics, averaging many models, combining models that make different mistakes, and
+finally adapting the normalisation layers to the test audio.
+
+\paragraph{Leaderboard noise.} Every public score is a multiple of $1/900$, so the public
+leaderboard uses about 900 of the 3000 test clips. At 83\% accuracy one standard error is
+$\sqrt{0.83 \cdot 0.17 / 900} \approx 1.25$ percentage points. Differences of one or two
+points between submissions are therefore suggestive, not conclusive.
+
+%=====================================================================================
+\section{Overview of the attempts}
+%=====================================================================================
+
+Table~\ref{tab:overview} summarises how the data processing, the model and the training
+changed from attempt to attempt. ``Try'' is the numbering used in the notebooks; one try can
+produce two submissions. Sections~\ref{sec:data}--\ref{sec:adabn} describe each ingredient in
+detail, Section~\ref{sec:hyper} the hyperparameters and Section~\ref{sec:validation} the
+validation-set results. The full submission history is in Section~\ref{sec:history}.
+
+\begin{table}[t]
+\centering
+\scriptsize
+\setlength{\tabcolsep}{3pt}
+\begin{tabularx}{\textwidth}{@{}c l l X X c@{}}
+\toprule
+try & input & model & training & augmentation & public \\
+\midrule
+1 & log-mel 64, FFT 512 & residual CNN & 5-fold CV on train.txt picks 17 epochs; 5 models refit on 9000 clips & speed, shift & 0.757 \\
+2 & log-mel 64, FFT 512 & residual CNN & one model, 300 epochs on train.txt + 100 on 9000 clips & speed, shift & 0.730 \\
+3 & log-mel 64, FFT 512 & residual CNN & as try 1, weight decay $10^{-3}$, early stopping, 42-epoch refit & + SpecAugment (2+2 masks) & 0.744 \\
+4 & log-mel 128, FFT 1024, per-clip loudness & residual CNN & 5-fold CV on 9000 clips, early stopping; fold models = ensemble; TTA & + tilt/EQ, freq.\ warp, 1+1 masks & 0.759 \\
+5 & as try 4 & CNN + transformer & as try 4, warmup, weight decay $10^{-2}$ & as try 4 & 0.770$^a$ \\
+6 & raw waveform & SincNet & one model on train.txt, best epoch on validation.txt & waveform tilt/EQ, speed, shift, masks & 0.782 / 0.800$^a$ \\
+7b & raw waveform & SincNet (C) & 5-fold, 200 epochs, mixup + SWA & as try 6 & 0.814 / 0.803$^a$ \\
+8 & log-mel, as try 4 & residual CNN (A) & as try 7b & as try 4 + mixup & 0.813$^a$ \\
+9 & log-mel, as try 4 & CNN + transformer (B) & as try 7b & as try 4 + mixup & 0.820$^a$ \\
+10 & raw waveform & SincNet & one model on train.txt, 300 epochs, SWA & as try 6 + mixup & 0.768 \\
+11 & raw waveform & SincNet + attention (D) & as try 7b & as try 7b & 0.813 / 0.830$^a$ \\
+12 & --- & A + B + C + D & no training: AdaBN predictions of tries 7b, 8, 9, 11 & --- & \best{0.836}$^a$ \\
+\bottomrule
+\end{tabularx}
+\caption{All attempts at a glance. $^a$Submitted as part of an ensemble of architectures. Where
+two scores are given, the first is the try's model alone and the second the ensemble that
+added it.}
+\label{tab:overview}
+\end{table}
+
+%=====================================================================================
+\section{Data processing}
+\label{sec:data}
+%=====================================================================================
+
+\subsection{Reading the audio}
+Every notebook reads the WAV files with Python's \code{wave} module and converts the 16-bit
+integers to floats in $[-1, 1)$ (divide by 32768). Multi-channel audio would be averaged to
+mono and other sample rates linearly resampled to 16~kHz; neither occurs in this data. Every
+clip is then cut or zero-padded at the end to exactly one second, 16\,000 samples, so that
+every input has the same shape.
+
+\subsection{Log-mel spectrogram features (tries 1--5, 8, 9)}
+\label{sec:features}
+The waveform is reflect-padded by half a window at both ends and framed with a Hann window and
+a hop of 160 samples (10~ms), giving 101 frames per clip. The power spectrum $|X_{t,k}|^2$ of
+each frame is projected onto triangular mel filters, spaced evenly on the mel scale
+$m = 2595 \log_{10}(1 + f/700)$ between 0 and 8~kHz, and the natural log is taken:
+\begin{equation}
+  S_{f,t} = \log \max\!\left(\sum_k M_{f,k}\, |X_{t,k}|^2,\; 10^{-10}\right).
+\end{equation}
+Two versions were used:
+\begin{itemize}
+  \item \textbf{Tries 1--3:} FFT size 512 (32~ms window) and 64 mel bands, so
+  $S \in \mathbb{R}^{64 \times 101}$.
+  \item \textbf{From try 4:} FFT size 1024 (64~ms window) and 128 mel bands,
+  $S \in \mathbb{R}^{128 \times 101}$. A mask damps mostly the higher frequencies, so a finer
+  frequency resolution was expected to help. The FFT size had to grow with it: with 128 mel
+  bands and a 512-point FFT, 26 of the lowest filters would cover one frequency bin or less.
+\end{itemize}
+
+\paragraph{Normalisation.} Tries 1--3 standardise each mel band with the mean and standard
+deviation of that band over the training clips (computed per fold, from the training part
+only, and stored with each model). Try 4 adds a \emph{per-clip} step before it: the mean log
+power over the whole spectrogram is subtracted. This removes the clip's overall loudness (one
+number per clip) but keeps the spectral shape, which carries the mask cue. Full per-band
+normalisation of each clip was also tried and removed too much of the signal.
+
+\subsection{Raw waveform input (tries 6, 7b, 10, 11)}
+The SincNet models read the 16\,000 samples directly. Each clip's mean is removed and it is
+scaled to unit RMS, which plays the same role as the per-clip loudness normalisation of the
+spectrograms. No other feature extraction is done: the network's first layer learns its own
+filterbank (Section~\ref{sec:sincnet}).
+
+\subsection{Augmentation}
+\label{sec:specaug}
+All augmentation runs on the GPU, redrawn for every clip in every batch, and only during
+training. It grew in three steps, each aimed at a problem seen in the previous one.
+
+\paragraph{Tries 1--2: time stretch and shift.} One \code{grid\_sample} on the normalised
+spectrogram stretches it in time by a factor $\sim U(0.85, 1.15)$ and shifts it by up to
+$\pm 8$ frames (80~ms). Positions outside the clip become 0.
+
+\paragraph{Try 3: SpecAugment.} SpecAugment~\cite{specaugment} was added on top: 2 frequency
+bands of up to 8 mel bins and 2 time spans of up to 10 frames are set to 0, the per-band mean
+after normalisation.
+
+\paragraph{From try 4: speaker and channel augmentation.} After adversarial validation showed
+that the test set has new speakers and a different channel, augmentation was redesigned to
+imitate exactly those differences (Figure~\ref{fig:specaug}):
+\begin{enumerate}
+  \item \textbf{Random tilt and EQ}, on the log-mel spectrogram before normalisation. With
+  $p \in [-\tfrac12, \tfrac12]$ the position on the mel axis,
+  \begin{equation}
+    g(p) = \tau p + \sum_{k=1}^{3} \frac{a_k}{k} \cos\!\left(\pi k (p + \tfrac12) + \varphi_k\right),
+    \qquad \tau \sim U(-1, 1),\; a_k \sim U(-0.3, 0.3),\; \varphi_k \sim U(0, 2\pi),
+  \end{equation}
+  is added to every frame (in natural-log power units, so $\pm1$ is about $\pm4.3$~dB). This
+  imitates a different microphone or channel and makes the absolute high-frequency level,
+  which differs between train and test, unreliable.
+  \item \textbf{Time stretch, time shift and frequency warp} in a single
+  \code{grid\_sample}: speed $\sim U(0.85, 1.15)$, shift of up to $\pm8$ frames, and a
+  stretch of the mel axis by $\sim U(0.90, 1.10)$. The frequency warp moves formants and
+  harmonics up or down, as a different vocal-tract length would (a form of
+  VTLP~\cite{vtlp}).
+  \item \textbf{Milder SpecAugment}: one band of up to 12 of the 128 mel bins and one span of
+  up to 10 frames.
+\end{enumerate}
+
+\paragraph{Waveform augmentation (SincNet models).} The same ideas, done on audio in one pass
+per batch (Figure~\ref{fig:waveaug}):
+\begin{enumerate}
+  \item FFT of the clip; multiply the spectrum by the random tilt/EQ curve $e^{g(p)/2}$ above,
+  with $p$ the position of each FFT bin on the mel axis, and zero one random band of up to
+  9\% of the mel axis;
+  \item inverse FFT at 4 times the length (band-limited upsampling);
+  \item read the upsampled signal at new positions: speed $\sim U(0.88, 1.12)$, which changes
+  tempo and pitch together like a different speaker, and a shift of up to $\pm80$~ms;
+  positions outside the clip become silence;
+  \item normalise to unit RMS again and silence one random span of up to 100~ms.
+\end{enumerate}
+
+\paragraph{Mixup (from try 7b).} Every training clip is blended with a random partner from the
+same batch, and the targets are blended with the same weight~\cite{mixup}:
+\begin{equation}
+  \lambda \sim \mathrm{Beta}(0.4, 0.4), \qquad
+  \tilde y = \lambda y_a + (1-\lambda) y_b .
+\end{equation}
+With $\alpha = 0.4$ most mixes are dominated by one clip. Two half-weighted voices get a
+``half-mask'' target, which penalises confident predictions far from the training data. That
+is exactly the overconfidence seen in the earlier tries (Figures~\ref{fig:try2}
+and~\ref{fig:overfit}). Waveforms are mixed directly and renormalised to unit RMS;
+log-mel spectrograms are mixed in the \emph{power} domain, which approximates the spectrogram
+of the two clips played together:
+\begin{equation}
+  \tilde S = \log\!\left(\lambda e^{S_a} + (1-\lambda) e^{S_b}\right)
+  = \mathrm{logaddexp}\!\left(S_a + \log\lambda,\; S_b + \log(1-\lambda)\right),
+\end{equation}
+after which the clip's mean log power is subtracted again. The other augmentations are
+applied on top of the mix. Training accuracy is counted against the label of the dominant
+clip, which is why training curves stay below validation curves from try 7b on.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\textwidth]{augmentation_examples.png}
+\caption{Spectrogram augmentation from try 4 on, used by members A and B, on two unmasked
+(top) and two masked clips (bottom). Each column is one transform; the last column combines
+all of them with random strengths, as in training.}
+\label{fig:specaug}
+\end{figure}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\textwidth]{sincnet_long_augmentation_examples.png}
+\caption{Waveform augmentation used by the SincNet models (C, D), shown as spectrograms of
+the augmented audio.}
+\label{fig:waveaug}
+\end{figure}
+
+%=====================================================================================
+\section{Models}
+\label{sec:models}
+%=====================================================================================
+
+Four network types were tested, two on log-mel spectrograms and two on the raw waveform. All
+end in a single logit, trained with binary cross-entropy whose positive class is weighted by
+the class ratio of the training clips, $w_+ = n_{\text{no mask}} / n_{\text{mask}} \approx 1$
+(\code{BCEWithLogitsLoss(pos\_weight=\ldots)}). The probability of \emph{mask} is the sigmoid
+of the logit, thresholded at 0.5. Table~\ref{tab:members} lists the four final versions.
+
+\begin{table}[t]
+\centering
+\small
+\begin{tabularx}{\textwidth}{@{}l X r r r r r@{}}
+\toprule
+ & & & \multicolumn{2}{c}{OOF, 9000 clips} & test & \\
+\cmidrule(lr){4-5}
+member & input & params & accuracy & log loss & mask \% & time \\
+\midrule
+A. residual CNN (try 8)           & 128-band log-mel spectrogram & 691\,073 & 0.8630 & 0.3209 & 59.9 & 8.7 h \\
+B. CNN + transformer (try 9)      & 128-band log-mel spectrogram & 640\,130 & 0.8870 & 0.2820 & 61.8 & 6.6 h \\
+C. SincNet (try 7b)               & raw waveform                 & 677\,569 & 0.9000 & 0.2681 & 58.0 & 9.2 h \\
+D. SincNet + attention (try 11)   & raw waveform                 & 835\,273 & 0.9069 & 0.2573 & 57.0 & 10.1 h \\
+\midrule
+ensemble, $\tfrac14$ each & & 2\,844\,045 & \best{0.9314} & \best{0.2431} & 60.6 & \\
+\bottomrule
+\end{tabularx}
+\caption{The four members of the final ensemble. Accuracy and log loss are out-of-fold
+(every clip is predicted by the fold model that did not train on it), with test-time
+augmentation. ``test mask \%'' is the share of test clips predicted as masked, without AdaBN
+(labelled data: 51.2\%). ``time'' is the wall-clock time of the 5-fold training on a
+GTX~1650 laptop GPU.}
+\label{tab:members}
+\end{table}
+
+\subsection{Residual CNN on log-mel spectrograms (tries 1--4, member A)}
+\label{sec:cnn}
+The first model, kept with small changes until the end, is a small ResNet~\cite{resnet}.
+Each of its three residual blocks is two $3\times3$ convolutions with BatchNorm and an
+activation between them, a $1\times1$ convolution with BatchNorm on the skip path when the
+channel count changes, an activation after the addition, and $2\times2$ max pooling. Tries 1
+and 2 use ReLU; from try 3 (head) and try 4 (everywhere) it is LeakyReLU with slope 0.01.
+
+\begin{center}
+\small
+\begin{tabular}{@{}ll@{}}
+\toprule
+stage & output shape (from try 4) \\
+\midrule
+input (normalised log-mel)                         & $1 \times 128 \times 101$ \\
+residual block $1\to32$, max pool $2\times2$       & $32 \times 64 \times 50$ \\
+residual block $32\to64$, max pool $2\times2$      & $64 \times 32 \times 25$ \\
+residual block $64\to128$, max pool $2\times2$     & $128 \times 16 \times 12$ \\
+adaptive average pool                              & $128 \times 4 \times 6$ \\
+flatten, linear $3072\to128$, LeakyReLU, dropout 0.35 & 128 \\
+linear $128\to1$                                   & logit \\
+\bottomrule
+\end{tabular}
+\end{center}
+With 64 mel bands (tries 1--3) the shapes are halved along the frequency axis; the adaptive
+pooling makes the head identical.
+
+\subsection{CNN front-end and transformer encoder (tries 5 and 9, member B)}
+\label{sec:transformer}
+By try 4, tuning the CNN had stopped improving the test score. An ensemble only helps when
+its members make \emph{different} mistakes, so try 5 added a model that looks at the clip in
+a different way. The CNN only sees local patterns and averages them; a transformer
+encoder~\cite{transformer} lets every time step compare itself with every other step of the
+clip, and attention pooling lets the model choose which time steps matter. The input,
+normalisation and augmentation are identical to the CNN.
+\begin{center}
+\small
+\begin{tabular}{@{}ll@{}}
+\toprule
+stage & output shape \\
+\midrule
+residual block $1\to32$, max pool $2\times2$                      & $32 \times 64 \times 50$ \\
+residual block $32\to64$, max pool $2\times2$                     & $64 \times 32 \times 25$ \\
+residual block $64\to128$, max pool $2\times1$ (frequency only)   & $128 \times 16 \times 25$ \\
+average into 4 frequency bands                                    & $128 \times 4 \times 25$ \\
+one token per 40~ms step: linear $512\to128$ + learned position embedding & $25 \times 128$ \\
+2 transformer encoder layers (4 heads, FFN 256, pre-norm, GELU, dropout 0.1) & $25 \times 128$ \\
+final LayerNorm, attention pooling                                & 128 \\
+dropout 0.3, linear $128\to1$                                     & logit \\
+\bottomrule
+\end{tabular}
+\end{center}
+Attention pooling replaces the flatten layer of the CNN. For tokens $z_1, \ldots, z_{25}$,
+\begin{equation}
+  \alpha_t = \operatorname{softmax}_t\!\left(w_2^\top \tanh(W_1 z_t + b_1) + b_2\right),
+  \qquad h = \sum_{t=1}^{25} \alpha_t z_t ,
+\end{equation}
+with $W_1 \in \mathbb{R}^{64\times128}$. It lets the model put more weight on voiced frames,
+where the muffling of a mask is audible, and less on silence (Figure~\ref{fig:tfattention}).
+It also removes the large flatten head (about 390k parameters), so the model stays small:
+a transformer trained from scratch on 9000 one-second clips overfits quickly. For the same
+reason it is trained with the usual recipe for transformers: a 5-epoch warmup, weight decay
+$10^{-2}$ and gradient clipping at norm 1.0.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\textwidth]{transformer_swa_attention.png}
+\caption{Member B on four held-out clips of the last fold: normalised log-mel spectrogram
+(top) and the attention-pooling weight of each of the 25 time steps (bottom; dotted line:
+equal weights). The weights vary strongly between time steps: unlike the CNN, the model does
+not average the clip evenly.}
+\label{fig:tfattention}
+\end{figure}
+
+\subsection{SincNet on the raw waveform (tries 6, 7b, 10, member C)}
+\label{sec:sincnet}
+Try 5 showed that the ensemble gains from members that see the clip differently. The SincNet
+goes as far from the mel spectrogram as possible without pretraining: it reads the raw
+waveform. A plain 1D CNN would have to learn every tap of its first-layer filters, which comes
+out noisy with 9000 clips. In SincNet~\cite{sincnet}, each first-layer filter is a band-pass
+filter described by only two learnable numbers, its cutoff frequencies, so the network learns
+its own filterbank instead of using the fixed mel scale.
+
+\paragraph{The sinc layer.} A band-pass filter with cutoffs $f_1 < f_2$ (Hz) is the
+difference of two ideal low-pass filters. Sampled at $t_n = n / 16000$,
+$n = -125, \ldots, 125$ (251 taps, 15.7~ms):
+\begin{equation}
+  h[n] = \frac{\sin(2\pi f_2 t_n) - \sin(2\pi f_1 t_n)}{\pi t_n} \cdot w[n] \Big/ \; 2(f_2 - f_1),
+  \qquad h[0] = 1,
+\end{equation}
+where $w$ is a Hamming window, which removes the ripple of the truncated sinc. Dividing by the
+centre value gives every filter the same peak; the BatchNorm after the layer evens out the
+output levels. The learnable parameters are $\ell$ and $b$ (per filter, stored in kHz):
+\begin{equation}
+  f_1 = 30 + 1000\,|\ell|, \qquad f_2 = \min\!\left(f_1 + 50 + 1000\,|b|,\; 8000\right).
+\end{equation}
+Storing the cutoffs in kHz matters: Adam moves each parameter by roughly the learning rate
+per step, so cutoffs stored in Hz would barely move. The 80 filters are initialised as
+adjacent bands equally spaced on the mel scale between 30~Hz and Nyquist. This is a
+deterministic starting point, not learned weights. The kernels are rebuilt from the cutoffs
+at every forward pass, and the convolution is computed with an FFT: a 251-tap direct
+convolution over 16\,000 samples is very slow on the GPU.
+
+\paragraph{Architecture.}
+\begin{center}
+\small
+\begin{tabular}{@{}ll@{}}
+\toprule
+stage & output shape \\
+\midrule
+input waveform (zero mean, unit RMS)                         & $1 \times 16000$ \\
+SincConv, 80 filters, 251 taps (160 learnable numbers)       & $80 \times 16000$ \\
+max pool 4, BatchNorm, LeakyReLU                             & $80 \times 4000$ \\
+1D residual block $\to64$, kernel 5, max pool 4              & $64 \times 1000$ \\
+1D residual block $\to128$, kernel 5, max pool 4             & $128 \times 250$ \\
+1D residual block $\to128$, kernel 3, max pool 2             & $128 \times 125$ \\
+1D residual block $\to256$, kernel 3, max pool 2             & $256 \times 62$ \\
+statistics pooling: mean and std of each channel over time   & 512 \\
+dropout 0.35, linear $512\to128$, LeakyReLU, dropout 0.35, linear $128\to1$ & logit \\
+\bottomrule
+\end{tabular}
+\end{center}
+The architecture is the same in tries 6, 7b and 10; only the training differs
+(Section~\ref{sec:hyper}). Figure~\ref{fig:filters} shows the learned filterbank: the filters
+move only a little from their mel initialisation, so most of the learning happens in the
+convolutional layers above them.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\textwidth]{sincnet_long_learned_filters.png}
+\caption{Member C, the sinc filterbank. Left: pass band of every filter before (grey, mel
+spacing) and after training (blue, fold 5). Right: number of filter centres per 500~Hz band.}
+\label{fig:filters}
+\end{figure}
+
+\subsection{SincNet with attention (try 11, member D)}
+\label{sec:attention}
+Member D is the SincNet with two attention mechanisms borrowed from ECAPA-TDNN~\cite{ecapa},
+a strong speaker-recognition architecture, rewritten from scratch. Everything else (sinc
+layer, residual blocks, augmentation, folds, training recipe) is unchanged. The attention adds
+157\,704 parameters.
+
+\paragraph{Squeeze-and-excitation: attention over channels.} Inside every residual block, the
+output $U \in \mathbb{R}^{C\times T}$ of the convolution branch is rescaled channel by channel
+before the skip connection is added~\cite{senet}:
+\begin{equation}
+  s = \sigma\!\left(W_2\, \mathrm{ReLU}\!\left(W_1\, \tfrac{1}{T}\textstyle\sum_t U_{:,t}\right)\right)
+  \in (0,1)^C, \qquad
+  \text{out} = \mathrm{pool}\!\left(\mathrm{LeakyReLU}\!\left(s \odot U + \mathrm{skip}(x)\right)\right),
+\end{equation}
+with $W_1 \in \mathbb{R}^{C/8 \times C}$ and $W_2 \in \mathbb{R}^{C \times C/8}$. The early
+channels correspond roughly to frequency bands, so the network can turn up, for each clip,
+the bands in which a mask removes energy.
+
+\paragraph{Attentive statistics pooling: attention over time.} Member C summarises the
+$256 \times 62$ feature map by the plain mean and standard deviation of each channel over all
+62 time steps, silence included. Member D weights the time steps instead~\cite{asp,ecapa}.
+For each step $t$, the features $h_t$ are concatenated with the clip's global mean $\mu$ and
+standard deviation $\sigma$ (context), and a small network scores every channel $c$ at every
+step:
+\begin{align}
+  e_t &= W_2 \tanh\!\left(W_1 [h_t; \mu; \sigma] + b_1\right) + b_2 \in \mathbb{R}^{256},
+  \qquad \alpha_{c,t} = \frac{\exp e_{c,t}}{\sum_{\tau} \exp e_{c,\tau}}, \\
+  \tilde\mu_c &= \sum_t \alpha_{c,t}\, h_{c,t}, \qquad
+  \tilde\sigma_c = \sqrt{\textstyle\sum_t \alpha_{c,t}\, h_{c,t}^2 - \tilde\mu_c^2},
+\end{align}
+with hidden width 128 ($W_1 \in \mathbb{R}^{128\times768}$, $W_2 \in \mathbb{R}^{256\times128}$,
+both $1\times1$ convolutions). The 512 pooled numbers $[\tilde\mu; \tilde\sigma]$ go to the
+same classifier head as member C. Figure~\ref{fig:pooling} shows that the learned pooling
+weights stay fairly close to uniform, with a moderate preference for some voiced segments.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\textwidth]{sincnet_attention_pooling.png}
+\caption{Member D, attentive statistics pooling on four held-out clips: waveform (top) and
+pooling weight of each of the 62 time steps, averaged over channels (bottom; dotted line:
+equal weights).}
+\label{fig:pooling}
+\end{figure}
+
+%=====================================================================================
+\section{Training procedures}
+\label{sec:training}
+%=====================================================================================
+
+The way the models were trained changed more than the models themselves. All runs use
+AdamW~\cite{adamw}, batch size 64 and a peak learning rate of $10^{-3}$.
+
+\subsection{Tries 1--3: choose the length by cross-validation, then refit}
+\paragraph{Try 1.} 5-fold CV on the 8000 \code{train.txt} clips (6400 / 1600 per fold), at
+most 50 epochs with a cosine learning-rate decay from $10^{-3}$ to $10^{-5}$, weight decay
+$10^{-4}$, early stopping after 10 epochs without a lower validation-fold loss. The median
+best epoch (17) became the training length of 5 new models trained on all 9000 clips; their
+averaged probabilities are submission 1. Its OOF accuracy on \code{train.txt} was 0.869.
+
+\paragraph{Try 2: one long-trained model.} To test whether more training helps, a single CNN
+trained for 300 epochs on \code{train.txt}, monitored on \code{validation.txt}, then 100 more
+epochs on all 9000 clips at a lower learning rate ($3\cdot10^{-4}$, cosine). The training
+curves (Figure~\ref{fig:try2}) show the problem that dominated the early tries: the training
+loss falls to almost 0 and training accuracy reaches 100\%, while the validation loss
+reaches its minimum at epoch 21 (0.386) and then rises to 1.81. Validation accuracy stays at
+0.85--0.88: the network memorises the training clips and becomes overconfident. It scored
+0.730 on the test set, the worst result of the project.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\textwidth]{try2_train_validation.png}
+\caption{Try 2, one CNN trained for 300 epochs on \code{train.txt}: loss (left) and accuracy
+(right) on the augmented training clips and on \code{validation.txt}. Strong overfitting
+after about 20 epochs.}
+\label{fig:try2}
+\end{figure}
+
+\paragraph{Try 3: more regularisation.} Back to the try 1 scheme, with SpecAugment, weight
+decay $10^{-3}$ (10 times higher), up to 100 epochs and patience 15. The best epochs per fold
+were 36, 38, 49, 42 and 59, so the 5 refit models trained for 42 epochs. The 5 CV models
+reached 0.882 on \code{validation.txt} (the best of tries 1--3) and 0.889 OOF on
+\code{train.txt}, but the test score fell to 0.744. This was the first clear sign that local
+scores do not predict the test score, and it led to the adversarial validation of try 4.
+
+\subsection{Tries 4--6: 5 folds on all labelled clips, early stopping}
+From try 4 the CV runs on all 9000 labelled clips (7200 / 1800 per fold) and the 5
+early-stopped fold models \emph{are} the final ensemble, with no refit. Every model in the
+ensemble has then been scored on clips it never trained on, and the runtime halves. Try 4
+trains for at most 100 epochs with patience 15 and weight decay $5\cdot10^{-4}$, between
+tries 1 and 3. Try 5 (transformer) allows 120 epochs with patience 20. Try 6 trained one
+SincNet on \code{train.txt} for 100 epochs and kept the epoch with the lowest
+\code{validation.txt} loss (epoch 45). Its curves (Figure~\ref{fig:try6}) repeat the pattern
+of try 2 more mildly: after epoch 45 the validation loss creeps up while validation accuracy
+holds at 0.85--0.87.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\textwidth]{try6_train_validation.png}
+\caption{Try 6, one SincNet trained on \code{train.txt}, validated on
+\code{validation.txt}. The best validation loss is at epoch 45 (dotted line).}
+\label{fig:try6}
+\end{figure}
+
+\subsection{From try 7b: mixup, long schedule and stochastic weight averaging}
+\label{sec:recipe}
+The final recipe was developed for the SincNet (try 7b), then applied unchanged to the CNN
+(try 8) and the transformer (try 9), and kept for the attention SincNet (try 11).
+
+\paragraph{Learning-rate schedule.} For epoch $e = 0, 1, \ldots, 199$
+(Figure~\ref{fig:overfit}, bottom),
+\begin{equation}
+  \eta_e = \begin{cases}
+    \eta_{\max} \cdot \dfrac{e+1}{W}, & e < W \quad\text{(warmup)}\\[8pt]
+    \eta_{\text{swa}} + (\eta_{\max} - \eta_{\text{swa}}) \cdot
+    \tfrac12\!\left(1 + \cos \pi\,\dfrac{e - W}{160 - W}\right), & W \le e < 160\\[8pt]
+    \eta_{\text{swa}}, & e \ge 160
+  \end{cases}
+\end{equation}
+with $\eta_{\max} = 10^{-3}$ and $\eta_{\text{swa}} = 2\cdot10^{-4}$. Weight decay is applied
+to weight matrices only: not to biases, normalisation parameters, the transformer's position
+embedding, or the sinc cutoffs (decay would pull every cutoff towards 0~Hz).
+
+\paragraph{Stochastic weight averaging.} There is no early stopping: every fold trains for a
+fixed 200 epochs. During the last 40 epochs the learning rate is constant, so the weights keep
+moving around a good region of the loss surface instead of settling into one sharp point.
+Their running average
+\begin{equation}
+  \theta_{\text{SWA}} = \frac{1}{40} \sum_{e=161}^{200} \theta_e
+\end{equation}
+lies near the centre of that region, which usually generalises better and is better
+calibrated~\cite{swa}. The averaged weights no longer match the BatchNorm statistics of any
+single epoch, so these are recomputed with one pass over the fold's \emph{clean} (not
+augmented, not mixed) training clips (\code{torch.optim.swa\_utils.update\_bn}). For
+comparison, every notebook also keeps the single epoch with the lowest validation-fold loss
+(Section~\ref{sec:hyper-swa}).
+
+Mixup and SWA remove the overfitting of the earlier tries completely
+(Figures~\ref{fig:overfit} and~\ref{fig:sinccurves}): the validation loss no longer rises, and training accuracy on the
+mixed clips stays below validation accuracy for all 200 epochs.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\textwidth]{cv_train_validation.png}\\[4pt]
+\includegraphics[width=\textwidth]{cnn_swa_cv_train_validation.png}
+\caption{The same residual CNN, 5 folds. \textbf{Top:} try 4, without mixup and SWA: the
+training loss keeps falling while the validation loss stops improving after about 30 epochs
+and becomes noisy; training accuracy pulls away from validation accuracy (overfitting).
+\textbf{Bottom:} try 8, with mixup and SWA (member A): no overfitting over 200 epochs, and the
+validation curve flattens during the constant-learning-rate averaging phase (after the
+dotted line).}
+\label{fig:overfit}
+\end{figure}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\textwidth]{sincnet_long_cv_train_validation.png}
+\caption{Member C (try 7b), training curves of the 5 folds. Training accuracy (augmented,
+mixed clips) stays below validation accuracy throughout; validation loss is still slowly
+falling when weight averaging starts.}
+\label{fig:sinccurves}
+\end{figure}
+
+%=====================================================================================
+\section{Inference: test-time augmentation and AdaBN}
+\label{sec:adabn}
+%=====================================================================================
+
+\subsection{Test-time augmentation}
+\label{sec:tta}
+From try 4 on, every fold model predicts 7 versions of each clip: the original, two time
+shifts, and four mild speed or frequency changes (Table~\ref{tab:hyper}). The 7
+probabilities are averaged. The views are the same transformations used in training, at
+fixed, small strengths, so they stay inside the distribution the model learned.
+
+\subsection{AdaBN: adapting the normalisation layers to the test audio}
+Every model contains BatchNorm layers. During training, a BatchNorm layer normalises each
+channel $c$ of its input with the mean and variance of the current batch, then applies a
+learned scale $\gamma_c$ and shift $\beta_c$:
+\begin{equation}
+  y_c = \gamma_c \, \frac{x_c - \mu_c}{\sqrt{\sigma_c^2 + \epsilon}} + \beta_c .
+\end{equation}
+It also keeps running averages of $\mu_c$ and $\sigma_c^2$, and at prediction time uses those
+stored \emph{training} statistics. For the SWA models they are recomputed on the clean
+training clips after averaging. The test clips, however, come from other speakers and another
+channel (Section~1), so the features they produce arrive at different levels, and the layers
+normalise them with the wrong $\mu_c$ and $\sigma_c$.
+
+AdaBN~\cite{adabn} replaces the stored statistics by statistics of the test set itself. The
+function \code{adapt\_batchnorm}, present in every notebook since try 4, does this for each
+fold model:
+\begin{enumerate}
+  \item copy the trained model, so the original is untouched;
+  \item in every BatchNorm layer, delete the stored running mean and variance and switch the
+  layer to a cumulative average (\code{momentum = None}), so every batch counts equally;
+  \item run all 3000 test clips through the network once, in batches of 64, without
+  gradients, without augmentation and with dropout off. The outputs are thrown away: the pass
+  only lets every BatchNorm layer measure $\mu_c$ and $\sigma_c^2$ of its input on the test
+  audio;
+  \item switch the layers back to prediction mode and predict the test clips with the 7 TTA
+  views as usual.
+\end{enumerate}
+No weight changes and no label is used; only $2C$ numbers per BatchNorm layer are
+re-estimated. Because each layer is adapted to the output of the already-adapted layers before
+it, the correction propagates through the network. In the CNN + transformer only the CNN
+front-end is adapted; the transformer's LayerNorm normalises each clip by itself and needs no
+adapting.
+
+\subsection{Effect of AdaBN}
+AdaBN predictions were computed and saved by every notebook since try 4, but not submitted
+until submission 16: they change many labels and cannot be checked on labelled data (the
+labelled clips come from the training distribution, where the stored statistics are already
+right). Figure~\ref{fig:adabn} and Table~\ref{tab:adabn} compare the share of test clips
+predicted as masked with and without AdaBN.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\textwidth]{adabn_mask_fraction.pdf}
+\caption{Share of the 3000 test clips predicted as masked, with TTA (circles) and with TTA
+after AdaBN (squares). Dashed line: share of masked clips in the labelled data.}
+\label{fig:adabn}
+\end{figure}
+
+\begin{table}[t]
+\centering
+\small
+\begin{tabular}{@{}l ccc@{}}
+\toprule
+model & masked, TTA & masked, TTA + AdaBN & test labels changed \\
+\midrule
+CNN, early stopping (try 4)          & 60.1\% & 65.4\% & 218 \\
+CNN + transformer, early stop.\ (try 5) & 63.8\% & 62.1\% & 141 \\
+SincNet, early stopping (try 6)      & 60.6\% & 57.4\% & 173 \\
+SincNet, single model, SWA (try 10)  & 60.9\% & 57.6\% & 138 \\
+A. CNN, SWA (try 8)                  & 59.9\% & 58.4\% & 61 \\
+B. CNN + transformer, SWA (try 9)    & 61.8\% & 60.1\% & 71 \\
+C. SincNet, SWA (try 7b)             & 58.0\% & 54.9\% & 115 \\
+D. SincNet + attention, SWA (try 11) & 57.0\% & 54.8\% & 135 \\
+\midrule
+ensemble A + B + C + D (sub.\ 14 $\to$ 16) & 60.6\% & 58.5\% & 79 \\
+\bottomrule
+\end{tabular}
+\caption{AdaBN on the test set. ``Test labels changed'' counts the 3000 test clips whose
+predicted label differs with and without AdaBN.}
+\label{tab:adabn}
+\end{table}
+
+Three observations:
+\begin{itemize}
+  \item For every SWA model, AdaBN \emph{lowers} the predicted mask share by 1.5--3 points,
+  towards the 51\% of the labelled data. This is what correcting the channel shift should do:
+  part of the excess ``masks'' on test came from the test recordings' weaker high frequencies,
+  which look like a mask to a model normalised with training statistics.
+  \item The early-stopped CNN of try 4 is the exception: AdaBN \emph{raised} its mask share
+  from 60\% to 65\% and changed 218 labels (in one fold it went to 75\%). That is why AdaBN
+  was not trusted in try 4. Models trained with mixup and SWA are smoother and better
+  calibrated, so re-estimating their normalisation shifts them less (61--135 labels instead of
+  138--218) and in a consistent direction.
+  \item The ensemble changes only 79 labels (2.6\%): 70 from mask to no mask and 9 the other
+  way. Averaging four members cancels much of each member's individual change.
+\end{itemize}
+On the public leaderboard, submission 16 (submission 14 with AdaBN) scored \best{0.836},
+against 0.830 without it: 5 more correct clips out of about 900. That is within the
+leaderboard noise of $\pm1.25$ points on its own, but it agrees with the direction of the mask
+share and with the purpose of the method, so AdaBN is used in the final submission.
+
+%=====================================================================================
+\section{Hyperparameters and how they were chosen}
+\label{sec:hyper}
+%=====================================================================================
+
+Table~\ref{tab:hyper} lists the final hyperparameters of the four members.
+The learning rate ($10^{-3}$ peak), the batch size (64), the optimiser (AdamW), the loss
+(class-weighted binary cross-entropy) and the mixup $\alpha$ (0.4) were set once and not
+searched. The quantities that \emph{were} varied, and the evidence behind each choice, are
+below.
+
+\begin{table}[t]
+\centering
+\small
+\begin{tabular}{@{}l cccc@{}}
+\toprule
+ & A. CNN & B. CNN + transformer & C. SincNet & D. SincNet + att. \\
+\midrule
+input & \multicolumn{2}{c}{log-mel $128\times101$} & \multicolumn{2}{c}{waveform, 16\,000 samples} \\
+loss & \multicolumn{4}{c}{BCE with logits, positive class weight $n_0/n_1$} \\
+optimiser & \multicolumn{4}{c}{AdamW, batch size 64} \\
+epochs / SWA epochs & \multicolumn{4}{c}{200 / 161--200} \\
+learning rate & \multicolumn{4}{c}{$10^{-3}$ peak, cosine to $2\cdot10^{-4}$ at epoch 160, then constant} \\
+warmup epochs & 3 & 5 & 3 & 3 \\
+weight decay (AdamW) & $5\cdot10^{-4}$ & $10^{-2}$ & $5\cdot10^{-4}$ & $5\cdot10^{-4}$ \\
+gradient clipping & none & 1.0 & 5.0 & 5.0 \\
+dropout & 0.35 & 0.1 (encoder), 0.3 (head) & 0.35 & 0.35 \\
+mixup & \multicolumn{4}{c}{Beta(0.4, 0.4); power domain for A and B} \\
+folds / seed & \multicolumn{4}{c}{5 / 42} \\
+training augmentation & \multicolumn{2}{c}{\begin{tabular}{c}tilt/EQ, speed 0.85--1.15,\\ shift $\pm$8 frames, warp 0.9--1.1,\\ 1 freq.\ mask $\le$12 bins, 1 time mask $\le$10 frames\end{tabular}}
+ & \multicolumn{2}{c}{\begin{tabular}{c}tilt/EQ, speed 0.88--1.12,\\ shift $\pm$80 ms,\\ 1 freq.\ mask $\le$9\%, 1 time mask $\le$100 ms\end{tabular}} \\
+TTA views & \multicolumn{2}{c}{\begin{tabular}{c}original, shift $\pm$4 frames,\\ speed 0.95/1.05, warp 0.96/1.04\end{tabular}}
+ & \multicolumn{2}{c}{\begin{tabular}{c}original, shift $\pm$40 ms,\\ speed 0.95/1.05/0.97/1.03\end{tabular}} \\
+test-time BatchNorm & \multicolumn{4}{c}{AdaBN: statistics re-estimated on the 3000 test clips} \\
+\bottomrule
+\end{tabular}
+\caption{Hyperparameters of the four members of the final ensemble.}
+\label{tab:hyper}
+\end{table}
+
+\subsection{Features, regularisation and training length of the CNN (tries 1--4)}
+Table~\ref{tab:cnn-configs} compares the four configurations of the spectrogram CNN trained
+before mixup and SWA. The local estimate rises with stronger regularisation (try 3), but the
+test score does not; only the redesign of try 4 for unseen speakers and channels (more mel
+bands, per-clip loudness normalisation, tilt/EQ and frequency-warp augmentation) gave the best
+test score of the four, and it did so with the \emph{lowest} local accuracy. The median best
+epoch moved later as regularisation increased (17 $\to$ 42 $\to$ 52), a first hint that the
+stronger-regularised models needed longer training.
+
+\begin{table}[t]
+\centering
+\small
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}c l c c c l c c@{}}
+\toprule
+try & features & weight decay & SpecAug & patience & best epoch per fold & local acc. & public \\
+\midrule
+1 & 64 mel, FFT 512 & $10^{-4}$ & --- & 10 & median 17 & 0.869$^a$ & \best{0.757} \\
+2 & 64 mel, FFT 512 & $10^{-4}$ & --- & none (300 ep.) & 21 (min.\ val.\ loss) & 0.863$^b$ & 0.730 \\
+3 & 64 mel, FFT 512 & $10^{-3}$ & 2+2 masks & 15 & 36, 38, 49, 42, 59 & 0.882$^b$ & 0.744 \\
+4 & 128 mel, FFT 1024 & $5\cdot10^{-4}$ & 1+1 masks & 15 & 64, 57, 52, 46, 50 & 0.846$^c$ & \best{0.759} \\
+\bottomrule
+\end{tabular}
+\caption{Spectrogram CNN configurations before mixup and SWA. $^a$OOF on \code{train.txt}.
+$^b$\code{validation.txt} (try 2: last epoch; its best epoch reached 0.880, chosen on
+\code{validation.txt} itself). $^c$OOF on all 9000 clips. Local accuracies are not directly
+comparable across rows, because they are measured on different clips.}
+\label{tab:cnn-configs}
+\end{table}
+
+\subsection{Early stopping vs.\ best epoch vs.\ SWA}
+\label{sec:hyper-swa}
+Table~\ref{tab:swa} compares three ways of choosing the final weights for each architecture:
+the early-stopped models of the earlier tries, the single epoch with the lowest
+validation-fold loss within the 200-epoch run, and the SWA average. The ``best epoch'' is
+selected on the held-out clips themselves, so its score is slightly optimistic. SWA is as
+accurate as the best epoch without choosing anything on the held-out clips, and it is the
+variant used.
+
+\begin{table}[t]
+\centering
+\small
+\begin{tabular}{@{}l cc cc cc@{}}
+\toprule
+ & \multicolumn{2}{c}{earlier try, early stopping} & \multicolumn{2}{c}{best single epoch$^*$} & \multicolumn{2}{c}{SWA (used)} \\
+\cmidrule(lr){2-3}\cmidrule(lr){4-5}\cmidrule(lr){6-7}
+member & acc. & log loss & acc. & log loss & acc. & log loss \\
+\midrule
+A. CNN                & 0.8462 & 0.3522 & 0.8723 & 0.3071 & 0.8630 & 0.3209 \\
+B. CNN + transformer  & 0.8480 & 0.3467 & 0.8793 & 0.2894 & 0.8870 & 0.2820 \\
+C. SincNet            & ---    & ---    & 0.8991 & 0.2518 & 0.9000 & 0.2681 \\
+D. SincNet + attention& ---    & ---    & 0.9066 & 0.2408 & 0.9069 & 0.2573 \\
+\bottomrule
+\end{tabular}
+\caption{Out-of-fold accuracy and log loss on the 9000 labelled clips, with TTA. ``Earlier
+try'' is the same architecture trained without mixup and SWA, with early stopping (try 4
+CNN, try 5 transformer). $^*$Chosen on the held-out clips themselves, so optimistic.}
+\label{tab:swa}
+\end{table}
+
+\subsection{Training length and the start of averaging (tries 7, 7b, 10)}
+The first SWA run (try 7) trained for 100 epochs and averaged from epoch 36. It was stopped
+after the first fold: the validation loss was still falling at epoch 93, so averaging from
+epoch 36 mixed in clearly worse weights. Try 7b doubled the length and averaged only epochs
+161--200. Table~\ref{tab:folds} shows that this length is justified: within the 200-epoch
+runs, the epoch with the lowest validation loss is late in almost every fold (after epoch
+150 for both SincNets). The CNN peaks earlier (epochs 98--162) and is the only member for
+which the best epoch is clearly better than SWA (on 4 of 5 folds, by up to 1.5 points); for
+the transformer SWA is better on every fold, and for the SincNets the two are within a few
+tenths of a point.
+
+\begin{table}[t]
+\centering
+\small
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}l c ccccc@{}}
+\toprule
+member & & fold 1 & fold 2 & fold 3 & fold 4 & fold 5 \\
+\midrule
+\multirow{3}{*}{A. CNN (try 8)} & best epoch & 133 & 162 & 98 & 130 & 142 \\
+ & acc.\ best epoch & 0.872 & 0.872 & 0.873 & 0.873 & 0.872 \\
+ & acc.\ SWA & 0.872 & 0.862 & 0.861 & 0.858 & 0.863 \\
+\midrule
+\multirow{3}{*}{B. CNN + transformer (try 9)} & best epoch & 107 & 81 & 88 & 101 & 112 \\
+ & acc.\ best epoch & 0.876 & 0.877 & 0.867 & 0.886 & 0.890 \\
+ & acc.\ SWA & 0.894 & 0.882 & 0.868 & 0.896 & 0.896 \\
+\midrule
+\multirow{3}{*}{C. SincNet (try 7b)} & best epoch & 199 & 194 & 182 & 199 & 182 \\
+ & acc.\ best epoch & 0.913 & 0.896 & 0.893 & 0.903 & 0.892 \\
+ & acc.\ SWA & 0.912 & 0.897 & 0.891 & 0.907 & 0.894 \\
+\midrule
+\multirow{3}{*}{D. SincNet + attention (try 11)} & best epoch & 193 & 163 & 188 & 194 & 159 \\
+ & acc.\ best epoch & 0.911 & 0.906 & 0.907 & 0.907 & 0.903 \\
+ & acc.\ SWA & 0.914 & 0.902 & 0.901 & 0.912 & 0.907 \\
+\bottomrule
+\end{tabular}
+\caption{Per fold: the epoch with the lowest validation-fold loss among the 200, and the
+held-out accuracy (1800 clips, TTA) of that epoch and of the SWA average.}
+\label{tab:folds}
+\end{table}
+
+Try 10 tested the opposite direction: one SincNet with the same recipe, trained on
+\code{train.txt} only for 300 epochs and averaging epochs 251--300, instead of 5 fold models.
+It reached 0.898 on \code{validation.txt}, about as good as the 5-fold SincNet, but only 0.768
+on the test set against 0.814. Averaging 5 models trained on different data matters far more
+for unseen speakers than for the validation set.
+
+\subsection{Weight decay, warmup and gradient clipping}
+Weight decay was varied for the CNN in tries 1, 3 and 4 ($10^{-4}$, $10^{-3}$,
+$5\cdot10^{-4}$; Table~\ref{tab:cnn-configs}), and $5\cdot10^{-4}$ was kept for every
+CNN-type and SincNet model afterwards. The transformer uses $10^{-2}$ with a 5-epoch warmup
+and clipping at norm 1.0, the standard stabilisers for training a transformer from scratch.
+The SincNets use clipping at 5.0 as a safety net. These three settings were taken from common
+practice and not searched.
+
+\subsection{Ensemble weights}
+\label{sec:weights}
+In try 5 the weight of the transformer in the CNN + transformer average was swept from 0 to 1
+on the OOF predictions (Figure~\ref{fig:weights}). Both OOF accuracy and log loss are best
+between 0.4 and 0.6, and flat there, so 0.5 was used. Later tries searched all weight
+combinations on a 0.1 grid (Table~\ref{tab:weightgrid}). The best grid weights lower the OOF
+log loss by 0.01--0.02 compared with equal weights, at about the same OOF accuracy. Equal
+weights were used anyway, for two reasons. The OOF clips come from speakers the models have
+heard, while the test speakers are new, so weights fitted on OOF clips are tuned to the wrong
+distribution. And the grid optimum often gives a member weight 0 (the CNN in tries 9 and 11),
+while the leaderboard history shows that each member, added with an equal share, raised the
+test score.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\textwidth]{weight_sweep.pdf}
+\caption{Try 5: OOF accuracy (left) and log loss (right) of $(1-w)\cdot\text{CNN} +
+w\cdot\text{transformer}$ on the 9000 labelled clips. Dotted line: the weight used.}
+\label{fig:weights}
+\end{figure}
+
+\begin{table}[t]
+\centering
+\small
+\begin{tabular}{@{}l l ccc@{}}
+\toprule
+try & weights & OOF log loss & OOF accuracy & test masked \\
+\midrule
+\multirow{2}{*}{7b: (try 4 CNN, try 5 transf., C)} & equal thirds (used) & 0.2682 & 0.9010 & 63.1\% \\
+ & grid best (0.1, 0.2, 0.7) & 0.2561 & 0.9163 & 60.9\% \\
+\midrule
+\multirow{2}{*}{8: (A, try 5 transf., C)} & equal thirds (used) & 0.2630 & 0.9162 & 62.3\% \\
+ & grid best (0.2, 0.2, 0.6) & 0.2553 & 0.9229 & 61.0\% \\
+\midrule
+\multirow{2}{*}{9: (A, B, C)} & equal thirds (used) & 0.2517 & 0.9202 & 61.6\% \\
+ & grid best (0.0, 0.5, 0.5) & 0.2410 & 0.9243 & 61.1\% \\
+\midrule
+\multirow{4}{*}{11: (A, B, C, D)} & equal quarters (used) & 0.2431 & 0.9314 & 60.6\% \\
+ & both SincNets only (0, 0, 0.5, 0.5) & 0.2536 & 0.9113 & 57.7\% \\
+ & D replaces C (1/3, 1/3, 0, 1/3) & 0.2469 & 0.9197 & 61.4\% \\
+ & grid best (0.0, 0.4, 0.1, 0.5) & 0.2341 & 0.9298 & 60.5\% \\
+\bottomrule
+\end{tabular}
+\caption{Ensemble weights searched on the OOF predictions (0.1 grid, lowest log loss). The
+``both SincNets only'' row was submitted as submission 15 and scored 0.813, against 0.830
+for equal quarters.}
+\label{tab:weightgrid}
+\end{table}
+
+\subsection{Decision threshold}
+The threshold stays at 0.5. On the OOF predictions it is close to optimal: 0.50 gives
+0.9314, the best threshold (0.53) 0.9333 (Figure~\ref{fig:threshold}, left). On the test set
+the ensemble predicts 60.6\% masks (58.5\% with AdaBN) against 51.2\% in the labels. A
+threshold of about 0.6 would match the two fractions (Figure~\ref{fig:threshold}, right), and
+this variant is implemented in try 4, but there is no evidence that the test set has the
+same class balance as the training set, so it was never submitted. AdaBN reduces the gap
+without assuming a class balance.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\textwidth]{threshold_sweep.pdf}
+\caption{Decision threshold of the final ensemble. Left: OOF accuracy on the 9000 labelled
+clips. Right: share of test clips predicted as masked, without and with AdaBN.}
+\label{fig:threshold}
+\end{figure}
+
+%=====================================================================================
+\section{Results on the validation set}
+\label{sec:validation}
+%=====================================================================================
+
+Table~\ref{tab:validation} and Figure~\ref{fig:validation} give accuracy, precision, recall
+and F1 of the \emph{mask} class on the 1000 clips of \code{validation.txt} for every model and
+ensemble whose predictions were saved, scored as described in Section~1: from try 4 on, each
+validation clip is predicted by the fold model that did not train on it. Tries 1--3 saved no
+predictions; their validation accuracies are in Table~\ref{tab:cnn-configs}. AdaBN cannot be
+evaluated here, because it only changes test-set predictions (submission 16 has the same
+validation-set predictions as submission 14).
+
+\begin{table}[t]
+\centering
+\small
+\begin{tabular}{@{}l cccc c@{}}
+\toprule
+model (validation.txt, 1000 clips) & accuracy & precision & recall & F1 & public test \\
+\midrule
+CNN, early stopping (try 4)            & 0.840 & 0.840 & 0.862 & 0.851 & 0.759 \\
+CNN + transformer, early stop.\ (try 5) & 0.830 & 0.815 & 0.877 & 0.845 & --- \\
+SincNet, single run (try 6)$^*$         & 0.865 & 0.863 & 0.885 & 0.874 & 0.782 \\
+SincNet, single, SWA (try 10)           & 0.898 & 0.879 & 0.936 & 0.906 & 0.768 \\
+A. CNN, SWA (try 8)                     & 0.852 & 0.851 & 0.873 & 0.862 & --- \\
+B. CNN + transformer, SWA (try 9)       & 0.869 & 0.858 & 0.902 & 0.879 & --- \\
+C. SincNet, SWA (try 7b)                & 0.899 & 0.885 & 0.930 & 0.907 & 0.814 \\
+D. SincNet + attention, SWA (try 11)    & 0.895 & 0.894 & 0.909 & 0.901 & 0.813 \\
+\midrule
+sub.\ 5: try 4 CNN + try 5 transformer  & 0.854 & 0.841 & 0.892 & 0.866 & 0.770 \\
+sub.\ 6: tries 4 + 5 + try 6 SincNet$^*$ & 0.892 & 0.871 & 0.934 & 0.901 & 0.800 \\
+sub.\ 8: tries 4 + 5 + C                & 0.891 & 0.875 & 0.926 & 0.900 & 0.803 \\
+sub.\ 10: A + try 5 + C                 & 0.901 & 0.891 & 0.926 & 0.908 & 0.813 \\
+sub.\ 11: A + B + C                     & 0.910 & 0.901 & 0.932 & 0.916 & 0.820 \\
+sub.\ 15: C + D                         & 0.900 & 0.893 & 0.921 & 0.907 & 0.813 \\
+sub.\ 14 / 16: A + B + C + D            & \best{0.920} & \best{0.910} & \best{0.941} & \best{0.926} & 0.830 / \best{0.836} \\
+\bottomrule
+\end{tabular}
+\caption{Validation-set results, threshold 0.5, with TTA. Precision, recall and F1 refer to
+the \emph{mask} class. $^*$Try 6 kept the epoch with the lowest \code{validation.txt} loss,
+so its scores are optimistic. Try 10 trained on \code{train.txt} only; all other models are
+5-fold, scored on the validation clips each fold held out.}
+\label{tab:validation}
+\end{table}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\textwidth]{validation_metrics.pdf}
+\caption{The scores of Table~\ref{tab:validation}. Single architectures (circles), and
+ensembles of architectures (diamonds).}
+\label{fig:validation}
+\end{figure}
+
+\paragraph{Observations.}
+\begin{itemize}
+  \item \textbf{Recall is higher than precision for every model}, by 1.5--6 points: the models
+  call a clip ``mask'' more readily than ``no mask''. The final ensemble's confusion matrix on
+  \code{validation.txt} is 423 true negatives, 49 false positives, 31 false negatives and 497
+  true positives. On the test set the same bias is much stronger (58--61\% predicted masks),
+  which is the channel shift of Section~1, and what AdaBN partly corrects.
+  \item \textbf{The waveform models are the strongest single models} (F1 0.90--0.91 against
+  0.85--0.88 for the spectrogram models), on the validation set and on the test set.
+  \item \textbf{Mixup and SWA improve every architecture}: F1 0.851 $\to$ 0.862 for the CNN,
+  0.845 $\to$ 0.879 for the transformer, 0.874 $\to$ 0.907 for the SincNet.
+  \item \textbf{Almost every ensemble beats its best member}, and the four-model ensemble is
+  best on all four metrics (F1 0.926). The exception is submission 8, where two weak
+  early-stopped spectrogram models pulled the SincNet down (0.891 vs.\ 0.899); on the test set
+  too, it scored below the SincNet alone (0.803 vs.\ 0.814). The spectrogram members only
+  helped once they were retrained with mixup and SWA.
+  \item \textbf{The validation set does not rank the test scores reliably.} Try 10's single
+  SincNet is as good as the 5-fold SincNet on \code{validation.txt} (F1 0.906 vs.\ 0.907) but
+  4.6 points worse on the test set. The validation clips come from the training distribution
+  (adversarial AUC 0.54), so they reward fitting the known speakers, while the test set rewards
+  robustness to new ones.
+\end{itemize}
+
+%=====================================================================================
+\section{The ensemble}
+\label{sec:ensemble}
+%=====================================================================================
+
+The final prediction is
+\begin{equation}
+  \hat p(x) = \frac14 \sum_{m \in \{A,B,C,D\}} \bar p_m(x), \qquad
+  \hat y(x) = \mathbb{1}\left[\hat p(x) \ge 0.5\right],
+\end{equation}
+where $\bar p_m(x)$ is member $m$'s probability of \emph{mask}: the mean over its 5 fold
+models, each adapted to the test set with AdaBN, and for each fold model the mean over 7
+test-time augmentation views. In total the prediction for one test clip averages
+$4 \times 5 \times 7 = 140$ forward passes.
+
+\subsection{Why averaging helps here}
+Averaging can only change a label where the members disagree, and it can only fix errors
+that are not shared. Figure~\ref{fig:errcorr} shows the correlation between the members'
+out-of-fold errors (1 means identical mistakes). The two families make very different
+mistakes: errors of a spectrogram model and a waveform model correlate only 0.20--0.24, and
+both are wrong on just 3.2--3.4\% of the clips. Within a family the correlation is higher
+(0.46 for A--B, 0.56 for C--D), but still far from 1 (Table~\ref{tab:pairs}).
+
+\begin{figure}[t]
+\centering
+\begin{subfigure}[t]{0.38\textwidth}
+  \centering
+  \includegraphics[width=\textwidth]{error_correlation.pdf}
+  \caption{Correlation between members' OOF errors.}
+  \label{fig:errcorr}
+\end{subfigure}\hfill
+\begin{subfigure}[t]{0.60\textwidth}
+  \centering
+  \includegraphics[width=\textwidth]{member_folds.pdf}
+  \caption{Held-out accuracy per fold and on all 9000 clips.}
+  \label{fig:folds}
+\end{subfigure}
+\caption{The four members out of fold. (b) The equal-weight ensemble (diamonds) beats its best
+member on every fold, by 2.0--2.8 points.}
+\end{figure}
+
+\begin{table}[t]
+\centering
+\small
+\begin{tabular}{@{}l ccc@{}}
+\toprule
+pair & disagree & both wrong & error correlation \\
+\midrule
+A. CNN / B. CNN + transformer       & 12.0\% & 6.5\% & 0.46 \\
+A. CNN / C. SincNet                 & 16.9\% & 3.4\% & 0.20 \\
+A. CNN / D. SincNet + attention     & 16.1\% & 3.4\% & 0.22 \\
+B. CNN + transformer / C. SincNet   & 14.6\% & 3.3\% & 0.23 \\
+B. CNN + transformer / D. SincNet + attention & 14.2\% & 3.2\% & 0.24 \\
+C. SincNet / D. SincNet + attention & 7.6\%  & 5.8\% & 0.56 \\
+\bottomrule
+\end{tabular}
+\caption{Pairwise comparison of the members' OOF predictions on the 9000 labelled clips.}
+\label{tab:pairs}
+\end{table}
+
+The votes tell the same story. Out of fold, all four members agree on 75.6\% of the clips,
+and the ensemble is then right on 97--99\% of them. On the 748 clips (8.3\%) where the vote
+is split 2--2, the averaged probability decides and is right 67.6\% of the time, still well
+above chance. On the test set the members agree less: unanimous on 69.0\% of the clips and
+split 2--2 on 14.4\%. The correlation between the test probabilities of the two families
+drops from about 0.79 (OOF) to about 0.69. This is the speaker and channel shift of
+Section~1 again: on new speakers, members that look at the audio differently disagree more,
+which is where an ensemble has the most to offer.
+
+\subsection{Is every member needed?}
+Table~\ref{tab:loo} removes one member at a time. Every 3-model subset is worse than the full
+ensemble in OOF accuracy. Removing a SincNet costs most, removing the CNN least. Removing the
+CNN even lowers the OOF log loss, but each removal changes 128--145 test labels, so the
+choice matters on the test set. Keeping only the two SincNets (submission 15) lost 1.7
+points on the public test set (0.813 vs.\ 0.830): the spectrogram members are weaker alone,
+but they fix mistakes the waveform members make.
+
+\begin{table}[t]
+\centering
+\small
+\begin{tabular}{@{}l cc c@{}}
+\toprule
+ensemble (equal weights) & OOF accuracy & OOF log loss & test labels changed \\
+\midrule
+all four (submission 14)            & \best{0.9314} & 0.2431 & --- \\
+without A. CNN                      & 0.9293 & \best{0.2361} & 132 \\
+without B. CNN + transformer        & 0.9259 & 0.2505 & 131 \\
+without C. SincNet                  & 0.9197 & 0.2469 & 128 \\
+without D. SincNet + attention (= submission 11, 0.820) & 0.9202 & 0.2517 & 145 \\
+only C and D (= submission 15, 0.813) & 0.9113 & 0.2536 & --- \\
+\bottomrule
+\end{tabular}
+\caption{Leave-one-member-out, without AdaBN. ``Test labels changed'' counts the test clips
+whose label differs from submission 14.}
+\label{tab:loo}
+\end{table}
+
+%=====================================================================================
+\section{History of the attempts}
+\label{sec:history}
+%=====================================================================================
+
+Table~\ref{tab:history} lists all 16 submissions in order; Figure~\ref{fig:leaderboard} plots
+them.
+
+\begin{table}[p]
+\centering
+\small
+\begin{tabularx}{\textwidth}{@{}c c X c@{}}
+\toprule
+sub. & try & method & public \\
+\midrule
+1  & 1  & Residual CNN on 64-band log-mel (FFT 512); 5-fold CV on \code{train.txt} to choose the number of epochs, then 5 models retrained on all 9000 clips and averaged. & 0.757 \\
+2  & 2  & One CNN: 300 epochs on \code{train.txt}, then 100 more on train + validation. & 0.730 \\
+3  & 3  & Try 1 + SpecAugment, weight decay $10^{-3}$, early stopping. & 0.744 \\
+4  & 4  & Adversarial validation $\Rightarrow$ speaker/channel shift. 128 mels, FFT 1024, per-clip loudness normalisation, tilt/EQ + frequency warp augmentation, 5-fold CV on all 9000 clips (the fold models are the ensemble), TTA. & 0.759 \\
+5  & 5  & Try 4 CNN + new CNN-transformer with attention pooling, 50/50. & 0.770 \\
+6  & 6  & Single SincNet on the raw waveform (\code{train.txt} only) + tries 4 and 5, $\tfrac13$ each. & 0.800 \\
+7  & 6b & The try 6 SincNet alone. & 0.782 \\
+--- & 7 & 5-fold SincNet with SWA + mixup, 100 epochs, averaging from epoch 36. Stopped after fold 1: still improving at epoch 93. & --- \\
+8  & 7b & 5-fold SincNet, SWA + mixup, 200 epochs, averaging 161--200 + tries 4 and 5, $\tfrac13$ each. & 0.803 \\
+9  & 7b & The 5-fold SincNet alone (member C). & 0.814 \\
+10 & 8  & CNN retrained with SWA + mixup (member A) + try 5 transformer + member C, $\tfrac13$ each. & 0.813 \\
+11 & 9  & Members A, B (transformer retrained with SWA + mixup) and C, $\tfrac13$ each. & 0.820 \\
+12 & 10 & One SincNet with the try 7b recipe, trained on \code{train.txt} only (300 epochs, averaging 251--300), alone. & 0.768 \\
+13 & 11 & 5-fold SincNet with SE + attentive statistics pooling (member D) alone. & 0.813 \\
+14 & 11 & Members A, B, C and D, $\tfrac14$ each. & 0.830 \\
+15 & 11 & Members C and D only (the two SincNets), $\tfrac12$ each. & 0.813 \\
+16 & 12 & \textbf{Members A, B, C and D, $\tfrac14$ each, with AdaBN on the test audio (final).} & \best{0.836} \\
+\bottomrule
+\end{tabularx}
+\caption{All submissions. Public scores are on about 900 test clips ($\pm1.25$ points
+standard error).}
+\label{tab:history}
+\end{table}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.9\textwidth]{leaderboard.pdf}
+\caption{Public test accuracy of every submission. Squares combine several architectures;
+circles use one architecture (one model, or the 5 fold models of one architecture).}
+\label{fig:leaderboard}
+\end{figure}
+
+\paragraph{What worked.}
+\begin{itemize}
+  \item \textbf{Combining different architectures} gave the largest gains: +1.1 points when the
+  transformer joined the CNN (try 5), +3.0 points when SincNet joined them (try 6), and +1.0
+  point for the attention SincNet (try 11). Dropping the spectrogram models again (submission
+  15) cost 1.7 points.
+  \item \textbf{Reading the raw waveform.} SincNet was the strongest single model, both on the
+  validation set and on the test set.
+  \item \textbf{Mixup + SWA + a long schedule.} The recipe removed overfitting for every
+  architecture (Figure~\ref{fig:overfit}) and improved the OOF accuracy of the CNN by 1.7
+  points and of the transformer by 3.9 points.
+  \item \textbf{5-fold averaging instead of one model.} The same SincNet recipe scored 0.814
+  as a 5-fold average (submission 9) and 0.768 as a single model trained on 8000 clips
+  (submission 12), even though that single model reached 0.898 on \code{validation.txt}.
+  \item \textbf{AdaBN on the SWA ensemble} (submission 16): best score of the project, by
+  re-estimating normalisation statistics on the test audio, with no training and no labels.
+\end{itemize}
+
+\paragraph{What did not.}
+\begin{itemize}
+  \item \textbf{Longer single-model training} (try 2, 0.730) and \textbf{stronger
+  regularisation of the same CNN} (try 3, 0.744) did not beat the first 5-fold ensemble
+  (0.757). Try 2 overfitted heavily (Figure~\ref{fig:try2}).
+  \item \textbf{Validation scores did not predict test scores}: try 3 had the best
+  \code{validation.txt} accuracy of tries 1--3 (0.882) but a lower test score, and try 10
+  matched the 5-fold SincNet on \code{validation.txt} but lost 4.6 points on test.
+  \item \textbf{Attention inside SincNet} did not improve the single model on the test set
+  (0.813 vs.\ 0.814), despite a better OOF score. It helped only as an additional ensemble
+  member.
+  \item \textbf{SWA averaging started too early} (try 7, from epoch 36 of 100) mixed in
+  undertrained weights; the run was stopped after one fold.
+  \item \textbf{AdaBN on an early-stopped model} (try 4) moved the predictions the wrong way
+  (65\% predicted masks), so it was not submitted then.
+\end{itemize}
+
+%=====================================================================================
+\section{Implementation and reproduction}
+%=====================================================================================
+
+Everything is written in PyTorch, NumPy and Matplotlib (\code{requirements.txt}); audio is
+read with Python's \code{wave} module and all features are computed in NumPy or PyTorch. The
+models were trained on a laptop GTX~1650 (4~GB).
+
+Every try is a Jupyter notebook. The folder \code{scripts/} holds the same code as plain
+Python files: every notebook cell appears in the same order, markdown cells as comments, and
+the only addition is a block that selects a non-interactive Matplotlib backend when run
+outside Jupyter (every figure is saved to \code{mask\_model\_output/} anyway). Tries 1--3 come
+from earlier versions of \code{mask\_detection\_training.ipynb} in the git history (commits
+\code{4ab70ab}, \code{63a9bce}, \code{a9f2e8a}). Submission 7 was made from try 6's saved
+probabilities by \code{scripts/try06b\_sincnet\_only\_submission.py}, and submission 16 from
+the saved AdaBN probabilities of tries 7b, 8, 9 and 11 by
+\code{scripts/try12\_adabn\_ensemble\_submission.py}, without retraining. The summary figures
+and the validation-set metrics of this report are produced by \code{docs/make\_figures.py}.
+
+\begin{table}[h]
+\centering
+\small
+\begin{tabularx}{\textwidth}{@{}l l X@{}}
+\toprule
+notebook & script & writes / needs \\
+\midrule
+\code{mask\_detection\_training} (try 4)        & \code{try04\_\ldots} & \code{submission4.csv}; fold models \code{fold\_model\_k.pt} \\
+\code{mask\_detection\_transformer} (try 5)     & \code{try05\_\ldots} & \code{submission5.csv}, \code{ensemble\_probabilities.npz}; needs try 4 \\
+\code{mask\_detection\_sincnet\_single} (try 6) & \code{try06\_\ldots} & \code{submission6.csv}; needs try 5 \\
+\code{mask\_detection\_sincnet\_cv\_long} (try 7b) & \code{try07b\_\ldots} & \code{submission8/9.csv}, member C; needs try 5 \\
+\code{mask\_detection\_cnn\_swa} (try 8)        & \code{try08\_\ldots} & \code{submission10.csv}, member A; needs tries 4, 5, 7b \\
+\code{mask\_detection\_transformer\_swa} (try 9) & \code{try09\_\ldots} & \code{submission11.csv}, member B; needs tries 4, 5, 7b, 8 \\
+\code{mask\_detection\_sincnet\_single\_swa} (try 10) & \code{try10\_\ldots} & \code{submission12.csv}; needs try 7b \\
+\code{mask\_detection\_sincnet\_attention} (try 11) & \code{try11\_\ldots} & \code{submission13/14.csv}, member D; needs tries 5, 7b, 8, 9 \\
+(none, try 12) & \code{try12\_\ldots} & \code{submission16.csv}; needs tries 7b, 8, 9, 11 \\
+\bottomrule
+\end{tabularx}
+\caption{Notebooks, scripts and their dependencies. To reproduce the final submission from
+scratch, run tries 4, 5, 7b, 8, 9, 11 and 12 in this order (about 40 hours on the GTX~1650).}
+\label{tab:files}
+\end{table}
+
+%=====================================================================================
+\section{Conclusion}
+%=====================================================================================
+
+With no pretrained models and no extra data, the best result came from diversity and
+robustness rather than from tuning one model: four networks that see the audio in different
+ways (spectrogram CNN, spectrogram transformer, waveform SincNet, waveform SincNet with
+attention), each trained with the same anti-overfitting recipe (mixup, SWA, long schedule,
+speaker- and channel-style augmentation), averaged over 5 folds and 7 TTA views, and finally
+adapted to the test recordings by re-estimating their BatchNorm statistics. The final
+ensemble reaches 0.931 out of fold, F1 0.926 on the validation set and 0.836 on the public
+test set. The remaining gap is mostly the shift to unseen speakers, visible in the 58.5\% of
+test clips still predicted as masked. Methods that use the unlabelled test audio further,
+such as pseudo-labelling the test clips the ensemble is most confident about, are the natural
+next step.
+
+\begin{thebibliography}{99}\small
+\bibitem{sincnet} M.~Ravanelli and Y.~Bengio. Speaker recognition from raw waveform with
+SincNet. \emph{IEEE Spoken Language Technology Workshop (SLT)}, 2018.
+\bibitem{swa} P.~Izmailov, D.~Podoprikhin, T.~Garipov, D.~Vetrov and A.~G.~Wilson. Averaging
+weights leads to wider optima and better generalization. \emph{UAI}, 2018.
+\bibitem{mixup} H.~Zhang, M.~Cisse, Y.~N.~Dauphin and D.~Lopez-Paz. mixup: Beyond empirical
+risk minimization. \emph{ICLR}, 2018.
+\bibitem{specaugment} D.~S.~Park et al. SpecAugment: A simple data augmentation method for
+automatic speech recognition. \emph{Interspeech}, 2019.
+\bibitem{vtlp} N.~Jaitly and G.~E.~Hinton. Vocal tract length perturbation (VTLP) improves
+speech recognition. \emph{ICML Workshop on Deep Learning for Audio, Speech and Language}, 2013.
+\bibitem{senet} J.~Hu, L.~Shen and G.~Sun. Squeeze-and-excitation networks. \emph{CVPR}, 2018.
+\bibitem{asp} K.~Okabe, T.~Koshinaka and K.~Shinoda. Attentive statistics pooling for deep
+speaker embedding. \emph{Interspeech}, 2018.
+\bibitem{ecapa} B.~Desplanques, J.~Thienpondt and K.~Demuynck. ECAPA-TDNN: Emphasized channel
+attention, propagation and aggregation in TDNN based speaker verification.
+\emph{Interspeech}, 2020.
+\bibitem{resnet} K.~He, X.~Zhang, S.~Ren and J.~Sun. Deep residual learning for image
+recognition. \emph{CVPR}, 2016.
+\bibitem{transformer} A.~Vaswani et al. Attention is all you need. \emph{NeurIPS}, 2017.
+\bibitem{adamw} I.~Loshchilov and F.~Hutter. Decoupled weight decay regularization.
+\emph{ICLR}, 2019.
+\bibitem{adabn} Y.~Li, N.~Wang, J.~Shi, J.~Liu and X.~Hou. Revisiting batch normalization for
+practical domain adaptation. \emph{ICLR Workshop}, 2017.
+\end{thebibliography}
+
+\end{document}
