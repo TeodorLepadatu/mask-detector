@@ -1,9 +1,11 @@
 """Make the summary figures of the report from the saved predictions.
 
 Run from the repository root:  python docs/make_figures.py
-Reads mask_model_output/sincnet_attention_probabilities.npz (written by try 11), which holds
-the out-of-fold predictions of all four ensemble members, and writes docs/figures/*.pdf.
+Reads the predictions saved in mask_model_output/ by tries 4-30 (sincnet_attention_probabilities.npz,
+written by try 11, holds the out-of-fold predictions of the four members of submission 16) and
+writes docs/figures/*.pdf. Also copies two notebook figures into docs/figures/.
 """
+import shutil
 from pathlib import Path
 
 import matplotlib
@@ -15,7 +17,7 @@ ROOT = Path(__file__).resolve().parents[1]
 FIGURES = ROOT / "docs" / "figures"
 FIGURES.mkdir(parents=True, exist_ok=True)
 
-MEMBER_COLORS = ["#257de0", "#f47230", "#00b894", "#f2a600"]   # categorical slots 1-4
+MEMBER_COLORS = ["#257de0", "#f47230", "#00b894", "#f2a600", "#8a5cd6"]   # categorical slots 1-5
 ENSEMBLE_COLOR = "#3d3d3d"
 TEXT = "#191919"
 MUTED = "#666666"
@@ -46,60 +48,81 @@ def accuracy(probabilities, truth):
     return float(np.mean((probabilities >= 0.5) == truth))
 
 
-# 1. public leaderboard score of every submission
-scores = [0.757, 0.730, 0.744, 0.759, 0.770, 0.800, 0.782, 0.803, 0.814, 0.813, 0.820, 0.768,
-          0.813, 0.830, 0.813, 0.836]
-several = [False, False, False, False, True, True, False, True, False, True, True, False,
-           False, True, True, True]
-figure, axis = plt.subplots(figsize=(6.4, 2.6), constrained_layout=True)
-numbers = np.arange(1, len(scores) + 1)
-axis.plot(numbers, scores, color="#c9c9c9", linewidth=1, zorder=1)
-for flag, color, marker, name in ((False, MEMBER_COLORS[0], "o", "one architecture"),
-                                  (True, MEMBER_COLORS[1], "s", "ensemble of architectures")):
-    chosen = np.array(several) == flag
-    axis.scatter(numbers[chosen], np.array(scores)[chosen], s=36, color=color, marker=marker,
-                 edgecolors="white", linewidths=1.2, zorder=2, label=name)
-axis.annotate("0.836 (AdaBN)", (16, 0.836), xytext=(-6, 4), textcoords="offset points",
-              ha="right", color=TEXT, fontsize=8)
-axis.set_xticks(numbers)
+# The final ensemble (submission 30): (name, file, out-of-fold key, test key)
+OUTPUT = ROOT / "mask_model_output"
+FINAL = [
+    ("A. CNN", "cnn_swa", "out_of_fold_swa", "test_swa_tta_adabn"),
+    ("B. CNN + transformer", "transformer_swa_pseudo_dann", "out_of_fold_swa", "test_swa_tta_adabn"),
+    ("C. SincNet", "sincnet_long_dann", "out_of_fold_swa", "test_swa_tta_adabn"),
+    ("D. SincNet + attention", "sincnet_attention_dann", "out_of_fold_swa", "test_swa_tta_adabn"),
+    ("F. Fisher network", "fisher_network", "out_of_fold", "test"),
+]
+
+
+def load(name):
+    return np.load(OUTPUT / f"{name}_probabilities.npz" if "probabilities" not in name else OUTPUT / f"{name}.npz")
+
+
+final_oof_members = np.stack([load(file)[oof] for _, file, oof, _ in FINAL])       # (5, 9000)
+final_test_members = np.stack([load(file)[test] for _, file, _, test in FINAL])    # (5, 3000)
+
+# 1. public leaderboard score of every submission (there is no submission 27)
+scores = {1: 0.757, 2: 0.730, 3: 0.744, 4: 0.759, 5: 0.770, 6: 0.800, 7: 0.782, 8: 0.803, 9: 0.814,
+          10: 0.813, 11: 0.820, 12: 0.768, 13: 0.813, 14: 0.830, 15: 0.813, 16: 0.836, 17: 0.843,
+          18: 0.834, 19: 0.840, 20: 0.844, 21: 0.852, 22: 0.850, 23: 0.850, 24: 0.853, 25: 0.850,
+          26: 0.847, 28: 0.850, 29: 0.853, 30: 0.856}
+one_architecture = {1, 2, 3, 4, 7, 9, 12, 13}
+numbers, values = np.array(list(scores)), np.array(list(scores.values()))
+figure, axis = plt.subplots(figsize=(6.4, 2.8), constrained_layout=True)
+axis.plot(numbers, values, color="#c9c9c9", linewidth=1, zorder=1)
+for flag, color, marker, name in ((True, MEMBER_COLORS[0], "o", "one architecture"),
+                                  (False, MEMBER_COLORS[1], "s", "ensemble of architectures")):
+    chosen = np.array([(number in one_architecture) == flag for number in numbers])
+    axis.scatter(numbers[chosen], values[chosen], s=30, color=color, marker=marker,
+                 edgecolors="white", linewidths=1, zorder=2, label=name)
+for number, text, offset in ((16, "0.836\nAdaBN", (24, -30)), (21, "0.852\nDANN", (-8, 5)),
+                             (30, "0.856\nFisher", (0, 5))):
+    axis.annotate(text, (number, scores[number]), xytext=offset, textcoords="offset points",
+                  ha="center", color=TEXT, fontsize=7.5)
+axis.set_xticks(np.arange(2, 31, 2))
 axis.set_xlabel("submission")
 axis.set_ylabel("public test accuracy")
-axis.set_ylim(0.72, 0.845)
+axis.set_ylim(0.72, 0.875)
 axis.grid(True, axis="y")
-axis.legend(loc="upper left")
+axis.legend(loc="lower right")
 figure.savefig(FIGURES / "leaderboard.pdf")
 
-# 2. held-out accuracy per fold: the four members and their average
+# 2. held-out accuracy per fold: the five final members and their average
 folds = make_folds(labels)
-ensemble = out_of_fold.mean(axis=0)
-series = [(name, values, color) for name, values, color in zip(members, out_of_fold, MEMBER_COLORS)]
-series.append(("ensemble (1/4 each)", ensemble, ENSEMBLE_COLOR))
+series = [(name, values, color) for (name, *_), values, color in zip(FINAL, final_oof_members, MEMBER_COLORS)]
+series.append(("ensemble (1/5 each)", final_oof_members.mean(axis=0), ENSEMBLE_COLOR))
 groups = [f"fold {k}" for k in range(1, 6)] + ["all 9000"]
-figure, axis = plt.subplots(figsize=(6.4, 2.8), constrained_layout=True)
-offsets = np.linspace(-0.28, 0.28, len(series))
+figure, axis = plt.subplots(figsize=(6.4, 3.0), constrained_layout=True)
+offsets = np.linspace(-0.3, 0.3, len(series))
+print("held-out accuracy per fold and overall")
 for offset, (name, values, color) in zip(offsets, series):
     points = [accuracy(values[f], labels[f]) for f in folds] + [accuracy(values, labels)]
-    axis.scatter(np.arange(len(groups)) + offset, points, s=30, color=color,
+    print(f"  {name:24s} " + "  ".join(f"{point:.4f}" for point in points))
+    axis.scatter(np.arange(len(groups)) + offset, points, s=28, color=color,
                  marker="D" if color == ENSEMBLE_COLOR else "o", edgecolors="white",
                  linewidths=1, label=name, zorder=2)
 axis.axvline(4.5, color="#c9c9c9", linewidth=0.8)
 axis.set_xticks(np.arange(len(groups)), groups)
 axis.set_ylabel("held-out accuracy")
 axis.grid(True, axis="y")
-axis.legend(loc="upper center", bbox_to_anchor=(0.5, -0.13), ncol=5, fontsize=8,
+axis.legend(loc="upper center", bbox_to_anchor=(0.5, -0.13), ncol=3, fontsize=8,
             handletextpad=0.2, columnspacing=1.0)
 figure.savefig(FIGURES / "member_folds.pdf")
 
-# 3. how correlated the members' mistakes are (out of fold)
-wrong = (out_of_fold >= 0.5) != labels
+# 3. how correlated the final members' mistakes are (out of fold)
+wrong = (final_oof_members >= 0.5) != labels
 correlation = np.corrcoef(wrong.astype(float))
 figure, axis = plt.subplots(figsize=(3.6, 3.0), constrained_layout=True)
 image = axis.imshow(correlation, cmap="Blues", vmin=0, vmax=1)
-short = ["CNN", "CNN +\ntransformer", "SincNet", "SincNet +\nattention"]
-axis.set_xticks(range(4), short, fontsize=8)
-axis.set_yticks(range(4), short, fontsize=8)
-for row in range(4):
-    for column in range(4):
+axis.set_xticks(range(5), "ABCDF")
+axis.set_yticks(range(5), "ABCDF")
+for row in range(5):
+    for column in range(5):
         value = correlation[row, column]
         axis.text(column, row, f"{value:.2f}", ha="center", va="center", fontsize=8,
                   color="white" if value > 0.6 else TEXT)
@@ -111,13 +134,6 @@ figure.savefig(FIGURES / "error_correlation.pdf")
 # ------------------------------------------------------------------------------------------
 # Everything below uses the other saved prediction files, so it needs tries 4-11 to have run.
 # ------------------------------------------------------------------------------------------
-OUTPUT = ROOT / "mask_model_output"
-
-
-def load(name):
-    return np.load(OUTPUT / f"{name}.npz")
-
-
 try5 = load("ensemble_probabilities")              # try 4 CNN and try 5 transformer (OOF)
 try6 = load("sincnet_probabilities")               # try 6 SincNet (validation.txt only)
 try7b = load("sincnet_long_probabilities")         # member C
@@ -163,6 +179,13 @@ validation_rows = [   # (name, probabilities on the 1000 validation.txt clips, i
     ("sub. 11: A + B + C", (A[v] + B[v] + C[v]) / 3, True),
     ("sub. 15: C + D", (C[v] + D[v]) / 2, True),
     ("sub. 14/16: A + B + C + D", (A[v] + B[v] + C[v] + D[v]) / 4, True),
+    ("B, pseudo-labels + DANN (try 25)", final_oof_members[1][v], False),
+    ("C, DANN (try 23)", final_oof_members[2][v], False),
+    ("D, pseudo-labels + DANN (try 22)", final_oof_members[3][v], False),
+    ("F. Fisher vectors + SVM (try 29)", load("fisher_vector")["out_of_fold_pseudo"][v], False),
+    ("F. Fisher vectors + MLP (try 30)", final_oof_members[4][v], False),
+    ("sub. 24: four adapted members", final_oof_members[:4, v].mean(axis=0), True),
+    ("sub. 30: five members", final_oof_members[:, v].mean(axis=0), True),
 ]
 print("\nvalidation.txt (1000 clips)            accuracy precision recall  F1")
 for name, probabilities, _ in validation_rows:
@@ -170,7 +193,7 @@ for name, probabilities, _ in validation_rows:
                                                                      validation_labels)))
 
 # 4. validation.txt metrics, one panel per metric
-figure, axes = plt.subplots(1, 4, figsize=(6.6, 4.2), sharey=True, layout="constrained")
+figure, axes = plt.subplots(1, 4, figsize=(6.6, 5.6), sharey=True, layout="constrained")
 rows = np.arange(len(validation_rows))[::-1]
 values = np.array([scores(p, validation_labels) for _, p, _ in validation_rows])
 ensemble_flags = np.array([flag for *_, flag in validation_rows])
@@ -181,7 +204,7 @@ for column, (axis, title) in enumerate(zip(axes, ("accuracy", "precision", "reca
                      s=26, color=color, marker=marker, edgecolors="white", linewidths=1,
                      zorder=2, label=label)
     axis.set_title(title, fontsize=9, color=TEXT)
-    axis.set_xlim(0.80, 0.96)
+    axis.set_xlim(0.80, 0.97)
     axis.set_xticks([0.84, 0.92])
     axis.grid(True, axis="x")
 axes[0].set_yticks(rows, [name for name, *_ in validation_rows], fontsize=7.5)
@@ -271,5 +294,50 @@ axis.set_xlabel("test clips predicted masked")
 axis.grid(True, axis="x")
 axis.legend(loc="lower right", fontsize=7.5)
 figure.savefig(FIGURES / "adabn_mask_fraction.pdf")
+
+# 8. domain gap (probe AUC) of every member before and after fine-tuning
+gap_rows = [("A. CNN", "cnn_swa_dann", "cnn_swa_pseudo_dann"),
+            ("B. CNN + transformer", "transformer_swa_dann", "transformer_swa_pseudo_dann"),
+            ("C. SincNet", "sincnet_long_dann", "sincnet_long_pseudo_dann"),
+            ("D. SincNet + attention", None, "sincnet_attention_dann")]
+figure, axis = plt.subplots(figsize=(6.4, 2.5), constrained_layout=True)
+positions = np.arange(len(gap_rows))
+print("\ndomain gap       before   DANN   pseudo-labels + DANN")
+for position, (name, dann, both) in zip(positions, gap_rows):
+    before = load(both)["domain_gap_before"].mean()
+    values = [before, load(dann)["domain_gap_after"].mean() if dann else np.nan, load(both)["domain_gap_after"].mean()]
+    print(f"  {name:24s}" + "  ".join(f"{value:.3f}" for value in values))
+    for shift, value, color, label in zip((-0.25, 0, 0.25), values, (MUTED, MEMBER_COLORS[0], MEMBER_COLORS[1]),
+                                          ("before", "DANN", "pseudo-labels + DANN")):
+        if np.isfinite(value):
+            axis.bar(position + shift, value - 0.5, bottom=0.5, width=0.23, color=color,
+                     label=label if position == 0 else None)
+            axis.text(position + shift, value + 0.006, f"{value:.2f}", ha="center", fontsize=7.5, color=TEXT)
+axis.set_xticks(positions, [name for name, *_ in gap_rows])
+axis.set_ylim(0.5, 0.93)
+axis.set_ylabel("probe AUC (0.5 = no gap)")
+axis.grid(True, axis="y")
+axis.set_axisbelow(True)
+axis.legend(loc="upper left", ncol=3, fontsize=8)
+figure.savefig(FIGURES / "domain_gap.pdf")
+
+# 9. weight of the Fisher network next to the four members of submission 24 (weight 1 each)
+weights = np.linspace(0, 2, 17)
+four_oof, four_test = final_oof_members[:4].mean(axis=0), final_test_members[:4].mean(axis=0)
+blends = [(4 * four_oof + w * final_oof_members[4]) / (4 + w) for w in weights]
+changes = [np.sum(((4 * four_test + w * final_test_members[4]) / (4 + w) >= 0.5) != (four_test >= 0.5)) for w in weights]
+figure, axes = plt.subplots(1, 2, figsize=(6.4, 2.3), constrained_layout=True)
+for axis, series, label in ((axes[0], [accuracy(b, labels) for b in blends], "OOF accuracy"),
+                            (axes[1], changes, "test labels changed")):
+    axis.plot(weights, series, color=MEMBER_COLORS[0], linewidth=2, marker="o", markersize=4)
+    axis.axvline(1.0, color="#c9c9c9", linewidth=0.8, linestyle=":")
+    axis.set_xlabel("weight of F (A-D: 1 each)")
+    axis.set_ylabel(label)
+    axis.grid(True, axis="y")
+figure.savefig(FIGURES / "fisher_weight.pdf")
+
+# notebook figures used in the report
+for name in ("sincnet_long_dann_training.png", "fisher_vector_dictionary.png"):
+    shutil.copyfile(OUTPUT / name, FIGURES / name)
 
 print("\nwrote", *sorted(p.name for p in FIGURES.glob("*.pdf")))
