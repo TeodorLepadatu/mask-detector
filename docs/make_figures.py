@@ -70,7 +70,7 @@ final_test_members = np.stack([load(file)[test] for _, file, _, test in FINAL]) 
 scores = {1: 0.757, 2: 0.730, 3: 0.744, 4: 0.759, 5: 0.770, 6: 0.800, 7: 0.782, 8: 0.803, 9: 0.814,
           10: 0.813, 11: 0.820, 12: 0.768, 13: 0.813, 14: 0.830, 15: 0.813, 16: 0.836, 17: 0.843,
           18: 0.834, 19: 0.840, 20: 0.844, 21: 0.852, 22: 0.850, 23: 0.850, 24: 0.853, 25: 0.850,
-          26: 0.847, 28: 0.850, 29: 0.853, 30: 0.856}
+          26: 0.847, 28: 0.850, 29: 0.853, 30: 0.856, 31: 0.859, 32: 0.902}
 one_architecture = {1, 2, 3, 4, 7, 9, 12, 13}
 numbers, values = np.array(list(scores)), np.array(list(scores.values()))
 figure, axis = plt.subplots(figsize=(6.4, 2.8), constrained_layout=True)
@@ -81,13 +81,13 @@ for flag, color, marker, name in ((True, MEMBER_COLORS[0], "o", "one architectur
     axis.scatter(numbers[chosen], values[chosen], s=30, color=color, marker=marker,
                  edgecolors="white", linewidths=1, zorder=2, label=name)
 for number, text, offset in ((16, "0.836\nAdaBN", (24, -30)), (21, "0.852\nDANN", (-8, 5)),
-                             (30, "0.856\nFisher", (0, 5))):
+                             (30, "0.856\nFisher", (-6, 5)), (32, "0.902\nspeakers", (-8, -26))):
     axis.annotate(text, (number, scores[number]), xytext=offset, textcoords="offset points",
                   ha="center", color=TEXT, fontsize=7.5)
-axis.set_xticks(np.arange(2, 31, 2))
+axis.set_xticks(np.arange(2, 33, 2))
 axis.set_xlabel("submission")
 axis.set_ylabel("public test accuracy")
-axis.set_ylim(0.72, 0.875)
+axis.set_ylim(0.72, 0.915)
 axis.grid(True, axis="y")
 axis.legend(loc="lower right")
 figure.savefig(FIGURES / "leaderboard.pdf")
@@ -337,7 +337,8 @@ for axis, series, label in ((axes[0], [accuracy(b, labels) for b in blends], "OO
 figure.savefig(FIGURES / "fisher_weight.pdf")
 
 # notebook figures used in the report
-for name in ("sincnet_long_dann_training.png", "fisher_vector_dictionary.png"):
+for name in ("sincnet_long_dann_training.png", "fisher_vector_dictionary.png", "clip_links_joins.png",
+             "clip_links_check.png", "clip_links_speakers.png"):
     shutil.copyfile(OUTPUT / name, FIGURES / name)
 
 print("\nwrote", *sorted(p.name for p in FIGURES.glob("*.pdf")))

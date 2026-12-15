@@ -24,8 +24,8 @@
 \newcommand{\ind}{\mathbf{1}}
 
 \title{Surgical Mask Detection from Speech\\[4pt]
-\large A five-model ensemble trained from scratch and adapted to the test audio\\
-(0.856 public test accuracy)}
+\large A five-model ensemble trained from scratch, adapted to the test audio,\\
+and judged one recording at a time (0.902 public test accuracy)}
 \author{Lepadatu Teodor}
 \date{December 2026}
 
@@ -44,9 +44,13 @@ clip's sounds differ from typical sounds. The main difficulty is that the test s
 speakers and recording conditions that the labelled data does not. Three techniques use the
 \emph{unlabelled} test audio to reduce that difference: re-estimated BatchNorm statistics
 (AdaBN), training on confident pseudo-labels, and domain-adversarial training (DANN). The
-final submission (\code{submission30.csv}) averages the five models with equal weights and
-reaches \best{0.856} public test accuracy, 0.943 out-of-fold accuracy and an F1 of 0.937 on the
-provided validation set. For every technique, this report states the problem it addresses, its
+five models, averaged with equal weights, reach 0.856 public test accuracy, 0.943 out-of-fold
+accuracy and an F1 of 0.937 on the provided validation set. The final step does not change any
+model: the one-second clips were cut from longer recordings, and a self-supervised network finds
+from the sound alone which clips directly continue each other. Together with the speakers, which
+are found from the clips' voices, this lets the ensemble's answers be judged one recording and one
+speaker at a time, removing each speaker's bias towards one class. This raised the public test
+accuracy to \best{0.902} (\code{submission32.csv}). For every technique, this report states the problem it addresses, its
 mathematical formulation and the evidence for or against it. It also covers the
 hyperparameters, accuracy, precision, recall and F1 on the validation set, and all attempts,
 including the unsuccessful ones.
@@ -105,7 +109,7 @@ These are the validation-set scores reported in Section~\ref{sec:validation}. Tr
 trained a single model on \code{train.txt} only, and score \code{validation.txt} directly.
 
 \paragraph{Why local scores overestimate the test score.} The OOF accuracy of the final
-ensemble is 0.943, while its public test accuracy is 0.856. In try 4 this gap was measured
+five-model ensemble is 0.943, while its public test accuracy is 0.856. In try 4 this gap was measured
 with \emph{adversarial validation}: a classifier trained on simple spectrogram statistics to
 tell two splits apart.
 \begin{itemize}
@@ -127,7 +131,7 @@ leaderboard uses about 900 of the 3000 test clips. At 83\% accuracy one standard
 $\sqrt{0.83 \cdot 0.17 / 900} \approx 1.25$ percentage points. Differences of one or two
 points between submissions are therefore suggestive, not conclusive. (Two submissions that
 differ on only a few clips are compared more precisely than that, because most of their
-mistakes are shared.) The public score was also looked at 29 times, so the best of them is
+mistakes are shared.) The public score was also looked at 31 times, so the best of them is
 slightly optimistic: part of its lead is luck. Wherever possible, decisions below are therefore
 supported by the 9000 labelled clips as well.
 
@@ -164,6 +168,8 @@ SWA & a flatter, better generalising solution; no epoch has to be chosen & Eq.~\
 AdaBN & corrects the level of every feature for the test recordings & Eq.~\eqref{eq:bn}--\eqref{eq:adabn} \\
 pseudo-labels & show the network what the test speakers sound like with and without a mask & Eq.~\eqref{eq:pseudo}--\eqref{eq:pseudoloss} \\
 DANN & removes from the features what distinguishes test from labelled recordings & Eq.~\eqref{eq:dann}--\eqref{eq:lambda} \\
+clip links & consecutive seconds must have the same label & Eq.~\eqref{eq:infonce}--\eqref{eq:messages} \\
+speaker tilt & a new voice can sound ``masked'' to every model & Eq.~\eqref{eq:metric}--\eqref{eq:votes} \\
 \bottomrule
 \end{tabularx}
 \caption{The techniques of the final system, the reason for each, and where it is defined.}
@@ -177,8 +183,9 @@ DANN & removes from the features what distinguishes test from labelled recording
 Table~\ref{tab:overview} summarises how the data processing, the model and the training
 changed from attempt to attempt. ``Try'' is the numbering used in the notebooks; one try can
 produce two submissions. Up to try 11 the work is about better models; from try 12 on it is
-about using the test audio, and from try 28 on about adding a new kind of model.
-Sections~\ref{sec:data}--\ref{sec:testaudio} describe each ingredient in detail,
+about using the test audio, from try 28 on about adding a new kind of model, and in try 31 about
+judging clips together instead of one by one.
+Sections~\ref{sec:data}--\ref{sec:recordings} describe each ingredient in detail,
 Section~\ref{sec:hyper} the hyperparameters and Section~\ref{sec:validation} the validation-set
 results. The full submission history is in Section~\ref{sec:history}.
 
@@ -216,13 +223,14 @@ try & input & model & training & augmentation & public \\
 27 & raw waveform & C (from try 7b) & pseudo-labels (1088) + DANN & as try 7b & 0.847$^a$ \\
 28 & linear spectrogram, 3 windows & residual CNN & short test only & as try 8 & rejected \\
 29 & Fisher vectors & SVM (F) & pseudo-labels & --- & 0.850$^a$ \\
-30 & Fisher vectors & neural network (F) & pseudo-labels + DANN, mixup & --- & 0.853 / \best{0.856}$^a$ \\
+30 & Fisher vectors & neural network (F) & pseudo-labels + DANN, mixup & --- & 0.853 / 0.856$^a$ \\
+31 & raw waveform & clip matcher, speakers & self-supervised; links, speaker tilt, votes & cuts inside clips & 0.859 / \best{0.902}$^a$ \\
 \bottomrule
 \end{tabularx}
 \caption{All attempts at a glance. $^a$Submitted as part of an ensemble of architectures. Where
 two scores are given, the first is the try's model alone and the second the ensemble that
 added it; for try 24 they are the ensembles after B and after A, for try 30 the ensembles with
-F at half and at full weight. Tries 19 and 20 (pseudo-labels for B and A from scratch) were
+F at half and at full weight, for try 31 submission 30 with links and with speakers and links. Tries 19 and 20 (pseudo-labels for B and A from scratch) were
 prepared but not run, after try 18 lowered the score.}
 \label{tab:overview}
 \end{table}
@@ -1202,6 +1210,335 @@ groups, and the groups found in the labelled data were not balanced (mask shares
 for $k = 32$). Forcing the balance lowered the out-of-fold accuracy, so the idea was dropped.
 
 %=====================================================================================
+\section{Judging clips together: links and speakers (try 31)}
+\label{sec:recordings}
+%=====================================================================================
+
+Until try 30 every one-second clip was judged on its own. But the clips are not independent: they
+were cut from longer recordings. Every clip starts and ends in the middle of a sound wave, and the
+test set contains about 10 speakers with a few hundred clips each. Try 31 uses this structure in
+two ways. Neither changes a model or uses a test label; they change how the ensemble's answers are
+combined.
+
+\begin{enumerate}
+  \item \textbf{Links} (submission 31). Some clips directly continue others. Nobody puts on a mask
+  between two consecutive seconds, so linked clips must have the same label.
+  \item \textbf{Speakers} (submission 32). The models have never heard the test speakers, and to
+  them some voices simply sound masked. Once the clips of each speaker are known, this bias can be
+  measured and removed.
+\end{enumerate}
+
+\paragraph{What kind of method this is.} It is not a better mask detector, and it would not help
+with a single isolated clip. It uses how this data set was made, in the same spirit as AdaBN,
+pseudo-labels and DANN, which also learn from the unlabelled test audio. It follows the rules (no
+extra data, no pretrained model), but it is a different kind of gain than a better classifier, and
+it is reported here for that reason as a separate step.
+
+\subsection{Finding consecutive clips}
+\label{sec:links}
+Where a recording was cut, the wave at the end of one clip continues at the start of the next: same
+height, same slope, same point of the voice's vibration, same vowel (Figure~\ref{fig:joins}). Each
+clip was also scaled to the same peak level separately, so the loudness jumps at the join and has
+to be ignored. A two-stage network learns to recognise such joins. It is trained only on the
+competition's audio and uses no labels.
+
+\paragraph{Training without labels.} Any clip can be cut at a random sample $t$: the sound after the
+cut truly continues the sound before it. That gives an unlimited number of examples with a known
+answer. The clips' real beginnings and ends, where the matcher is used later, never serve as
+training cuts, and 1500 clips are kept out of the training completely to measure it.
+
+\paragraph{Stage 1: a dual encoder.} One network reads the 2048 samples (128~ms) before a cut, the
+other the 2048 samples after it. Each sees its side at several zoom levels, always starting at the
+cut: the nearest 64 and 256 samples, smoothed versions reaching further out, a sharpened version, and
+log spectra of six windows. Every view is scaled to unit loudness. Three fully connected layers
+with residual connections (1536 units each) turn the views into a vector of length 1 in
+$\mathbb{R}^{384}$. In a batch of $B = 1536$ cuts with vectors $a_i$ (before) and $b_i$ (after),
+each $a_i$ has to pick its own $b_i$ among all $B$, and the other way round (InfoNCE,
+\cite{infonce}):
+\begin{equation}
+  \mathcal{L} = -\frac{1}{2B}\sum_{i=1}^{B}\left[\log\frac{e^{\tau a_i\cdot b_i}}{\sum_j e^{\tau a_i\cdot b_j}}
+  + \log\frac{e^{\tau a_i\cdot b_i}}{\sum_j e^{\tau a_j\cdot b_i}}\right],
+  \label{eq:infonce}
+\end{equation}
+with a learned sharpness $\tau$. After 14\,400 steps (26 minutes), the true continuation of a
+held-out cut is ranked first among 9000 candidates in 90.9\% of the cases and among the first ten in
+98.2\%.
+
+\paragraph{Stage 2: does this pair really fit?} Stage 1 always names a best partner, but most test
+clips have no continuation in the test set. A second network therefore looks at each of the 20 most
+likely partners together with the clip, and may answer ``none''. Its most informative input comes
+from linear prediction, a classic of speech processing: each sample can be predicted from the 24
+before it, $\hat x_n = \sum_{k=1}^{24} c_k\, x_{n-k}$, with coefficients $c_k$ fitted by least squares
+on 30~ms of one side. These coefficients predict the first samples \emph{across} the join, with the
+gain $g$ of the other side chosen to minimise the error:
+\begin{equation}
+  e_n = x_n - \sum_{k=1}^{24} c_k\, \tilde x_{n-k}, \qquad
+  \tilde x_m = \begin{cases} x_m & m \text{ after the join} \\ g\, x_m & m \text{ before the join} \end{cases},
+  \qquad n = 0, \ldots, 23 .
+  \label{eq:lpc}
+\end{equation}
+At a true join the errors $e_n$ are as small as elsewhere in the clip; at a wrong one there is a
+jump. This is computed from both sides. Together with the joined wave at three zoom levels, spectra
+before, across and after the join, and the stage-1 vectors, it gives 2102 features. A network of
+the same kind (1024 units) turns them into a score $s_{ij}$: the log-odds that clip $j$ continues
+clip $i$, against ``no continuation''. It is trained on each cut with its 7 most similar wrong
+partners out of 4096; in half of the examples the true partner is left out, so that ``none'' is
+the right answer. It finds 75\% of the true continuations at a rate of 1\% false alarms, and 90\% at
+10\%.
+
+\paragraph{One-to-one matching.} A clip has at most one successor and one predecessor. With $\pi$ the
+share of clips that have a successor at all, the link probabilities are
+\begin{equation}
+  p_{ij} \propto \frac{\pi}{1-\pi}\, e^{s_{ij}} \cdot P(i \text{ has no other successor}) \cdot P(j \text{ has no other predecessor}),
+  \label{eq:matching}
+\end{equation}
+computed by a few rounds of belief propagation. $\pi$ is estimated from the data by fixed-point
+iteration (replace $\pi$ by the average of the $p_{ij}$ per clip, repeat).
+
+\paragraph{A second opinion from the voice.} If a cut falls into a pause, many clips fit equally
+well. But two consecutive clips also share the speaker and the recording. Each clip is described by
+3076 numbers: the shifts of its frames relative to 128 typical sounds (as in
+Section~\ref{sec:fisher}), its average spectrum while speaking and while quiet, and its pitch,
+reduced to 200 by principal component analysis. The links found from the join alone ($p > 0.9$)
+show what changes between two seconds of one recording (the words) and what does not (voice,
+microphone, mask). With
+\begin{equation}
+  S_w = \frac{1}{2|\mathcal{E}|}\sum_{(i,j)\in\mathcal{E}} (x_i - x_j)(x_i - x_j)^\top, \qquad S_t = \mathrm{Cov}(x),
+  \label{eq:lda}
+\end{equation}
+linear discriminant analysis keeps the 30 directions $w$ with the largest ratio
+$w^\top S_t w \,/\, w^\top S_w w$. Clips are compared by the cosine of their angle in this space,
+and a logistic curve turns the cosine into evidence, which is added to $s_{ij}$ with weight 0.75.
+In a test with unseen speakers at the density of the test set this found 10\% more real links at
+the same reliability.
+
+\paragraph{Two checks.} The matcher never sees a mask label. If two labelled clips are really
+consecutive they must have the same label, while unrelated clips agree in about half of the cases.
+So a label agreement $a$ means that a share of about $2a-1$ of the links is real. And no test clip
+can continue a labelled one, because the test speakers are different: searching for such
+\emph{impossible} links with as many clips shows how many false links to expect among the test
+links. Table~\ref{tab:links} gives both. The link probabilities are honest: the share of real links
+predicted by the matcher matches the one measured with the labels (Figure~\ref{fig:linkcheck}).
+
+\begin{table}[!ht]
+\centering
+\small
+\begin{tabular}{@{}l ccc cc@{}}
+\toprule
+ & \multicolumn{3}{c}{labelled clips} & \multicolumn{2}{c}{test clips} \\
+\cmidrule(lr){2-4}\cmidrule(lr){5-6}
+link probability & links & same label & real (matcher's estimate) & links & impossible ones \\
+\midrule
+$p > 0.5$  & 5025 & 97.7\% & 95.3\% (96.2\%) & 494 & 27 \\
+$p > 0.9$  & 4447 & 99.4\% & 98.9\% (99.4\%) & 379 & 10 \\
+$p > 0.99$ & 3826 & 99.9\% & 99.8\% (99.9\%) & 307 & 5 \\
+\bottomrule
+\end{tabular}
+\caption{Links found by the matcher. ``Same label'': linked labelled clips with the same mask label.
+``Impossible ones'': links found between test clips and an equally large set of labelled clips,
+from the join alone (the voice comparison would reject such pairs too easily). About 58\% of the
+labelled clips and 18\% of the test clips have a successor in their own set; the test set contains
+a smaller part of each recording.}
+\label{tab:links}
+\end{table}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\textwidth]{clip_links_joins.png}
+\caption{Top: three pairs of test clips linked with $p > 0.99$, around the join (blue: end of one
+clip, orange: start of the other, each scaled to its own peak). The wave continues across the
+join. Bottom: the same clips followed by a random clip.}
+\label{fig:joins}
+\end{figure}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\textwidth]{clip_links_check.png}
+\caption{Left: link probability against the share of real links measured with the labels
+(labelled clips). Right: test clips whose label changes when the links are used.}
+\label{fig:linkcheck}
+\end{figure}
+
+\subsection{Combining linked clips}
+Let $u_i = \log\frac{\hat p_i}{1-\hat p_i}$ be the ensemble's log-odds of \emph{mask} for clip $i$. Two
+clips linked with probability $p_{ij}$ have the same label with probability
+$q_{ij} = \tfrac12 + \tfrac12 p_{ij}$. Belief propagation lets every clip tell its neighbours what it
+believes, weakened by the uncertainty of the link:
+\begin{equation}
+  m_{j\to i} = 2\,\mathrm{artanh}\!\left((2q_{ij}-1)\tanh\frac{u_j + \sum_{k\neq i} m_{k\to j}}{2}\right),
+  \qquad u_i' = u_i + \sum_j m_{j\to i} .
+  \label{eq:messages}
+\end{equation}
+On chains this gives the exact posterior; for a certain link it simply adds the two log-odds, so the
+surer clip wins. Clips without links keep their prediction. Links with $p < 0.1$ are ignored.
+
+On the labelled clips this raises the five-model ensemble from 0.943 to 0.970 out of fold (337 clips
+fixed, 95 broken), and every member by 3.6 to 6.2 points. But the labelled set contains a larger part
+of each recording: thinned out to the link density of the test set, the gain is 0.944 $\to$ 0.951,
+13\% of the errors. In the test set, submission 30 contradicted itself on 97 of the 494 links. The
+links change 100 test labels: \textbf{submission 31 scored 0.859}, against 0.856.
+
+\subsection{Finding the speakers}
+\label{sec:speakers}
+\paragraph{Why.} A test speaker has hundreds of clips, and looking at all of them reveals a different
+mistake. Submission 30 called 91\% of one test speaker's clips \emph{mask}. But every labelled speaker
+was recorded both ways, about equally often (41--67\% masked clips). For that speaker the models do
+not hear the mask but the voice: his clips get too much \emph{mask} evidence, all of them, and links
+cannot repair it, because his neighbours have the same bias. Neither the speakers nor their number
+are given, so they have to be found from the sound.
+
+\paragraph{The labelled speakers.} In the LDA space of Eq.~\eqref{eq:lda}, every clip's vector is
+averaged with those of its linked neighbours, and the labelled clips are clustered by $k$-means for
+$8 \le k \le 16$. The silhouette (how clearly separated the clusters are) rises up to $k = 12$ and
+then stays flat, because further clusters only split people; the smallest $k$ within 0.005 of the
+best is taken, $k = 12$. 99.6\% of the linked clips fall into the same cluster, and the true mask
+share of every cluster lies between 0.41 and 0.67, so no person is split into a masked and an
+unmasked half. With these 12 speakers, a validation by \emph{speaker} became possible for the first
+time (Section~\ref{sec:unseen}).
+
+\paragraph{The trap, and the test speakers.} The masked and unmasked recordings of one person also
+sound different. Plain clustering of the test clips took the masked and the unmasked recordings of
+one man for two people, one called 18\% and one 95\% masked by the ensemble; ``balancing'' each half
+would have made hundreds of correct answers wrong. So the test speakers are found in two steps:
+\begin{enumerate}
+  \item \textbf{Small groups} of about 60 clips that sound alike ($k$-means in the LDA space, with
+  the test set's own links weighted 20 times). Such a group is usually part of one recording of one
+  person.
+  \item \textbf{Joining the groups of one person.} How different can two recordings of one person
+  sound? The labelled speakers show it, the effect of the mask included. For each of them, the
+  average voice description $c$ of each small group is computed; $S_r$ is the covariance of these
+  averages around the speaker's mean, and $S_c$ the covariance of single clips. Two groups of $n$
+  clips are compared by
+  \begin{equation}
+    d^2(c_1, c_2) = (c_1-c_2)^\top \left(2S_r + \frac{2}{n}S_c + \epsilon I\right)^{-1}(c_1-c_2),
+    \label{eq:metric}
+  \end{equation}
+  where $c$ holds 40 principal components and the pitch quartiles. Differences that also occur
+  within one person, including those caused by the mask, count little. Ward's hierarchical clustering
+  joins the groups up to $d = 12$. Small groups are formed four times with different seeds, and two
+  clips belong to the same speaker if they end up together in at least half of the four results.
+\end{enumerate}
+The settings were chosen on labelled speakers that were left out of the training of $S_r$ and $S_c$,
+by how well the speakers were found, without using any predictions. About 9 of 10 clips ended up with
+the right person, and the true mask share of a found speaker differed from that of the real one by
+about 0.01. In the test set seven speakers were found (Figure~\ref{fig:speakers}, Table~\ref{tab:speakers}); two pairs of
+similar voices are probably merged, which matters little, since their mask shares are similar.
+
+\subsection{Removing each speaker's tilt}
+\paragraph{The tilt.} A speaker's log-odds $u_i$ are a mixture of his masked and unmasked clips. Two
+normal distributions with means $a < b$ and a common standard deviation $\sigma$ are fitted to them by
+expectation--maximisation, with the mixing share $w$ pulled towards one half by a prior worth half
+of the speaker's clips:
+\begin{equation}
+  \gamma_i = \frac{w\,\mathcal{N}(u_i; b, \sigma^2)}{w\,\mathcal{N}(u_i; b, \sigma^2) + (1-w)\,\mathcal{N}(u_i; a, \sigma^2)}, \quad
+  w = \frac{\sum_i \gamma_i + n/4}{3n/2}, \quad
+  b = \frac{\sum_i \gamma_i u_i}{\sum_i \gamma_i}, \quad
+  a = \frac{\sum_i (1-\gamma_i) u_i}{\sum_i (1-\gamma_i)} .
+  \label{eq:tilt}
+\end{equation}
+The border between mask and no mask then belongs halfway between the two means, so
+$u_i \leftarrow u_i - \tfrac{a+b}{2}$.
+
+\paragraph{Votes from the same recording.} Without the tilt, similar clips of the same speaker become
+useful witnesses. The 15 clips $N(i)$ of the same speaker that sound most like clip $i$ (LDA space)
+mostly come from the same recording, with the same label, and each gives a vote between $-1$ and $1$:
+\begin{equation}
+  u_i \leftarrow u_i + \frac{1}{15}\sum_{j\in N(i)} \tanh\frac{u_j}{2} .
+  \label{eq:votes}
+\end{equation}
+With the tilt still present these votes only repeated it and made the accuracy worse; without it
+they help. Finally the links are applied as in Eq.~\eqref{eq:messages}.
+
+\paragraph{A safety check.} If a found ``speaker'' were only one half of a person, all masked, a
+border through the middle of his clips would cut at random. The links reveal this, because two
+consecutive seconds belong on the same side. On left-out labelled speakers, linked clips stayed on
+the same side of the new border in 74\% of the cases for whole speakers, but in only 59\% when the
+border was forced through clips of one class. So a speaker's tilt is only removed if at least 62\%
+of his linked pairs stay together (and he has at least 15 of them). All seven test speakers passed,
+with 74--93\%.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\textwidth]{clip_links_speakers.png}
+\caption{The seven test speakers found (pitch, number of clips). Left: share of clips called masked
+by submission 30 (circles) and after removing the tilt and applying votes and links (squares);
+shaded: the range of the true shares of the twelve labelled speakers. Right: each speaker's
+log-odds; orange: the speaker's own border between mask and no mask.}
+\label{fig:speakers}
+\end{figure}
+
+\begin{table}[!ht]
+\centering
+\small
+\begin{tabular}{@{}r r c c c r@{}}
+\toprule
+clips & pitch & called masked: before $\to$ after & border moved to & linked pairs together & labels changed \\
+\midrule
+600 & 94 Hz  & 58\% $\to$ 55\% & $+0.37$ & 93\% of 105 & 27 \\
+280 & 111 Hz & 91\% $\to$ 49\% & $+1.73$ & 75\% of 53  & 118 \\
+547 & 115 Hz & 56\% $\to$ 51\% & $+0.32$ & 86\% of 70  & 40 \\
+568 & 126 Hz & 58\% $\to$ 54\% & $+0.22$ & 75\% of 79  & 46 \\
+289 & 213 Hz & 44\% $\to$ 49\% & $-0.17$ & 76\% of 34  & 28 \\
+389 & 213 Hz & 36\% $\to$ 50\% & $-0.74$ & 87\% of 45  & 60 \\
+311 & 230 Hz & 47\% $\to$ 50\% & $-0.29$ & 74\% of 43  & 19 \\
+\bottomrule
+\end{tabular}
+\caption{The test speakers found, and what removing the tilt changes. ``Border moved to'':
+$\tfrac{a+b}{2}$ in log-odds. ``Linked pairs together'': the safety check. Together with the
+links, 339 labels change against submission 30.}
+\label{tab:speakers}
+\end{table}
+
+\subsection{Testing on speakers the models have never heard}
+\label{sec:unseen}
+The usual folds cannot test any of this: their speakers are all known to the models, so there is
+little tilt (on the labelled clips, out of fold, removing it changes 0.970 to 0.968). With the twelve
+labelled speakers, a fair test became possible. Nine of them were split into three groups of three.
+For each group, three kinds of model were trained on the other nine speakers (a SincNet for 40
+epochs, a mel CNN for 30 epochs, both with SWA, mixup and AdaBN, and the Fisher-vector SVM) and
+tested on the three they had never heard. Then, 24 times, six unseen speakers were thinned out to
+the link density of the test set, and the whole procedure was run on them, links included, with
+nothing known about the speakers (Table~\ref{tab:unseen}).
+
+\begin{table}[!ht]
+\centering
+\small
+\begin{tabular}{@{}l c c@{}}
+\toprule
+nine unseen speakers, average of 24 samples & accuracy & gain (worst to best sample) \\
+\midrule
+ensemble of the three models                               & 0.746 & \\
++ links (as submission 31)                                 & 0.756 & $+1.0$ ($-0.5$ to $+2.1$) \\
++ tilt removed                                             & 0.761 & $+1.5$ ($-1.9$ to $+4.1$) \\
++ tilt removed and votes                                   & 0.771 & $+2.5$ ($-0.6$ to $+5.9$) \\
++ tilt removed, votes and links (as submission 32)         & \best{0.781} & $\mathbf{+3.4}$ ($+0.3$ to $+8.2$) \\
+the same, if the true speakers were known                  & 0.799 & $+5.2$ \\
+\bottomrule
+\end{tabular}
+\caption{The procedure on labelled speakers that the models never heard. The settings of the speaker
+search and of the safety check were chosen on six of the nine speakers; samples that include the
+other three gained 2.8 and 3.7 points.}
+\label{tab:unseen}
+\end{table}
+
+Two further observations from this test explain the public scores:
+\begin{itemize}
+  \item \textbf{Unseen speakers do get a strong tilt.} The ensemble called 22\% of one unseen speaker's
+  clips masked (truth: 57\%), and 30\% of another's (truth: 52\%); with their own border their
+  accuracy rose from 0.57 to 0.68 and from 0.69 to 0.74. On known speakers this does not happen.
+  \item \textbf{The surer of two linked clips is often wrong on new speakers.} Only 61\% of the label
+  changes made by the links were right, because a tilted speaker's clips are wrong \emph{and} sure.
+  Removing the tilt first is what makes the links and votes effective.
+\end{itemize}
+
+\paragraph{Result.} Submission 31 (links) scored 0.859, a gain of 3 public clips, at the low end of
+what the test predicted. Submission 32 (tilt, votes and links) scored \best{0.902}, 42 clips more
+than submission 30, more than the test with unseen speakers predicted. It changes 339 labels, a third
+of them for the speaker called 91\% masked. A gain this large on the public part (about 900 clips)
+cannot be luck, but the public score was also used to choose between the two submissions, and the
+private part may show a smaller gain.
+
+%=====================================================================================
 \section{Hyperparameters and how they were chosen}
 \label{sec:hyper}
 %=====================================================================================
@@ -1836,10 +2173,13 @@ sub. & try & method & public \\
 --- & 28 & CNN on linear-frequency spectrograms with three window lengths. Rejected after a short test. & --- \\
 28 & 29 & As 24, plus Fisher vectors with an SVM (member F) at half weight. & 0.850 \\
 29 & 30 & As 24, plus Fisher vectors with a neural network, pseudo-labels and DANN, at half weight. & 0.853 \\
-30 & 30 & \textbf{As 29, with all five members at equal weight (final).} & \best{0.856} \\
+30 & 30 & As 29, with all five members at equal weight. & 0.856 \\
+31 & 31 & As 30, with the predictions of linked (consecutive) clips combined. & 0.859 \\
+32 & 31 & \textbf{As 30, with each speaker's tilt removed, votes from the same recording, and links (final).} & \best{0.902} \\
 \bottomrule
 \end{tabularx}
-\caption{From submission 17 on: learning from the test audio, and a fifth member.}
+\caption{From submission 17 on: learning from the test audio, a fifth member, and judging clips
+together.}
 \label{tab:history2}
 \end{table}
 
@@ -1868,8 +2208,11 @@ circles use one architecture (one model, or the 5 fold models of one architectur
   \item \textbf{Adapting to the test audio.} AdaBN (+0.6 points), pseudo-labels for D (+0.7) and
   DANN for D and C (+0.9) together raised the same four architectures from 0.830 to 0.852.
   \item \textbf{A member that works differently.} Fisher vectors with a neural network raised the
-  ensemble's OOF accuracy from 0.934 to 0.943 and gave the best public score, although this member
+  ensemble's OOF accuracy from 0.934 to 0.943 and the public score to 0.856, although this member
   is clearly weaker alone than the SincNets.
+  \item \textbf{Judging one speaker at a time} (try 31). Removing each test speaker's tilt, with votes
+  from the same recording and links between consecutive clips, raised the public score from 0.856
+  to 0.902, the largest single gain of the project.
 \end{itemize}
 
 \paragraph{What did not.}
@@ -1946,12 +2289,13 @@ notebook & script & writes / needs \\
 \code{mask\_detection\_pseudo\_dann\_c} (try 27) & \code{try27\_\ldots} & \code{submission26.csv}; needs tries 18, 25, 26 \\
 \code{mask\_detection\_fisher\_vectors} (try 29) & \code{try29\_\ldots} & \code{submission28.csv}; needs try 25 \\
 \code{mask\_detection\_fisher\_network} (try 30) & \code{try30\_\ldots} & \code{submission29.csv}, member F; needs try 25 \\
+\code{mask\_detection\_clip\_links} (try 31) & \code{try31\_\ldots} & \code{submission31/32.csv}; needs tries 8, 22, 23, 25, 30 \\
 \bottomrule
 \end{tabularx}
 \caption{Notebooks, scripts and their dependencies. To reproduce the final submission from
-scratch, run tries 4, 5, 7b, 8, 9, 11, 12, 17, 22, 23, 24, 25 and 30 in this order (about 63 hours
-on the GTX~1650). \code{submission30.csv} is written by the last cell of try 30 with
-\code{F\_WEIGHT = 1.0} and that file name.}
+scratch, run tries 4, 5, 7b, 8, 9, 11, 12, 17, 22, 23, 24, 25, 30 and 31 in this order (about 64
+hours on the GTX~1650). Try 31 needs \code{submission30.csv}, written by the last cell of try 30
+with \code{F\_WEIGHT = 1.0} and that file name.}
 \label{tab:files}
 \end{table}
 
@@ -1959,8 +2303,7 @@ on the GTX~1650). \code{submission30.csv} is written by the last cell of try 30 
 \section{Conclusion}
 %=====================================================================================
 
-With no pretrained models and no extra data, the best result came from diversity and robustness
-rather than from tuning one model. Three steps made the difference:
+With no pretrained models and no extra data, the best result came from four steps:
 \begin{enumerate}
   \item \textbf{Models that do not overfit.} Mixup, weight averaging, a long schedule and
   augmentation that imitates other speakers and microphones improved every architecture.
@@ -1969,14 +2312,16 @@ rather than from tuning one model. Three steps made the difference:
   one by 3.2 points out of fold.
   \item \textbf{Using the unlabelled test audio.} AdaBN, pseudo-labels and domain-adversarial
   training brought the features of the test recordings closer to those of the labelled ones.
+  \item \textbf{Judging clips together.} The clips were cut from recordings of about ten test
+  speakers. A self-supervised matcher finds consecutive clips from the sound alone, the speakers are
+  found from their voices, and each speaker's bias towards one class is removed. This took the public
+  score from 0.856 to 0.902.
 \end{enumerate}
-The final ensemble reaches 0.943 out of fold, F1 0.937 on the validation set and 0.856 on the
-public test set. The remaining gap of almost 9 points is most likely the shift to unseen speakers
-and recording conditions. DANN reduced the measured domain gap but did not close it (probe AUC
-0.66--0.72 instead of 0.5), and no local measurement predicts the test score reliably. The most
-useful next step would therefore be a validation split by speaker, which would show directly which
-methods generalise to new voices. It needs speaker labels, or a better way to recover them than the
-clustering of Section~\ref{sec:rejected}.
+The last step also changed how the work could be evaluated. Out-of-fold scores come from speakers
+the models know and never showed the main problem, the bias of new voices; a validation on speakers
+the models have never heard, possible only once the speakers had been found, showed it clearly. The
+same test is the natural way to evaluate any further model: on unseen speakers the five-model
+ensemble's predecessors reached only about 75\%, far below the 94\% out of fold.
 
 \begin{thebibliography}{99}\small
 \bibitem{sincnet} M.~Ravanelli and Y.~Bengio. Speaker recognition from raw waveform with
@@ -2018,6 +2363,8 @@ large-scale image classification. \emph{ECCV}, 2010.
 regularized likelihood methods. \emph{Advances in Large Margin Classifiers}, MIT Press, 1999.
 \bibitem{fishermask} J.~V.~Egas-L\'opez. They are wearing a mask! Identification of subjects wearing
 a surgical mask from their speech by means of x-vectors and Fisher vectors. arXiv:2008.10014, 2020.
+\bibitem{infonce} A.~van den Oord, Y.~Li and O.~Vinyals. Representation learning with contrastive
+predictive coding. arXiv:1807.03748, 2018.
 \bibitem{szep} J.~Szep and S.~Hariri. Paralinguistic classification of mask wearing by image
 classifiers and fusion. \emph{Interspeech}, 2020.
 \end{thebibliography}
