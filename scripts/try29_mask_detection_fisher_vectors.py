@@ -1,76 +1,10 @@
-# Script version of mask_detection_fisher_vectors.ipynb (try 29).
-# Trains ensemble member F: Fisher vectors (how each clip's sounds differ from a learned
-# dictionary of typical sounds) classified by an SVM, adapted to the test recordings with
-# pseudo-labels from submission 24's ensemble. Runs on the CPU in minutes. Writes
-# submission28.csv: submission 24's four members + F (+ E from try 28, if INCLUDE_E).
-#
-# Every "# %%" line starts one notebook cell, in the notebook's order; "# %% [markdown]"
-# cells hold the notebook's markdown text as comments. The only addition is the block
-# right below.
-#
-# Run it from the repository root, or from any folder inside it:
-#     python scripts/try29_mask_detection_fisher_vectors.py
-
-# --- script-only addition (not in the notebook) -------------------------------------
-# Outside Jupyter, draw figures off-screen: plt.show() then doesn't open a window and
-# block the run. The notebook's own savefig calls still save every figure to disk.
-import sys
-import warnings
+# try 29: member F, Fisher vectors (how each clip's sounds differ from a learned dictionary of
+# typical sounds) classified by an SVM, with pseudo-labels from submission 24's ensemble
+# run: python scripts/try29_mask_detection_fisher_vectors.py
 
 import matplotlib
 
-if "ipykernel" not in sys.modules:
-    matplotlib.use("Agg")
-    warnings.filterwarnings("ignore", message=".*non-interactive.*cannot be shown")
-# -------------------------------------------------------------------------------------
-
-
-# %% [markdown]
-# # Surgical mask detection: try 29, Fisher vectors + SVM
-#
-# | submission | method | public test |
-# |---|---|---|
-# | 21 | A + B + C + D, with C and D fine-tuned with DANN | 0.852 |
-# | 24 | as 21, B fine-tuned with pseudo-labels + DANN | **0.853** |
-# | 25 | as 24, A fine-tuned with pseudo-labels + DANN | 0.850 |
-# | 26 | as 25, C fine-tuned with pseudo-labels + DANN | 0.847 |
-#
-# ## What a Fisher vector is
-#
-# An SVM needs one fixed-length list of numbers per clip, but a clip is about 100 short frames, each with its own sound. Averaging the frames would blur an "s" and an "a" together. A Fisher vector keeps them apart:
-#
-# 1. **Describe each frame** with 48 numbers: the shape of its spectrum (24) and how that shape is changing (24).
-# 2. **Learn a dictionary of typical sounds.** A Gaussian mixture model sorts the frames of all clips into 64 groups, without using the mask labels. One group may hold hissing sounds, another open vowels. Each group has a typical value and a typical spread.
-# 3. **Describe each clip by how it differs from the dictionary.** For every group, take the clip's frames that belong to it: are they *shifted* from the typical value, and are they *more or less spread out* than usual?
-#
-# That gives 64 groups × 48 numbers × 2 = **6144 numbers per clip**. An SVM then learns which shifts mean "mask". This suits the task: a mask changes every sound a little, and a Fisher vector compares like with like ("this clip's *s* sounds are duller than a typical *s*").
-#
-# The name comes from the mathematics: the numbers are the gradient of the clip's log-likelihood under the mixture model (the direction in which the model would have to move to fit this clip better), scaled by the *Fisher information*. Nothing is pretrained: the dictionary is learned from the competition's own clips.
-#
-# ## Why add it to the ensemble
-#
-# Alone it is weaker than the networks (about 0.85 out of fold; A has 0.863, D 0.911). But its mistakes are different: their correlation with the other members' mistakes is about 0.16, while C and D share 0.56 with each other. In a first test, adding it took the ensemble from 0.933 to 0.940 out of fold, fixing 99 labelled clips and breaking 36; giving any existing member double weight instead made the ensemble worse.
-#
-# ## The weak spot, and what was done about it
-#
-# Fisher vectors cope less well with the test recordings than the networks do. Measured by agreement with submission 24's ensemble on the test clips that ensemble is very sure about:
-#
-# | adaptation | agreement on confident test clips | (labelled clips) |
-# |---|---|---|
-# | none | 0.831 | 0.916 |
-# | Fisher vectors centred separately for labelled and test clips (the idea behind AdaBN) | 0.842 | 0.916 |
-# | other ways of normalising each set | 0.824–0.836 | 0.898–0.911 |
-# | **pseudo-labels** (each half of the clips predicted by a model trained on the other half) | **0.882** | 0.918 |
-#
-# So normalising hardly matters and pseudo-labels help a lot. This notebook uses both centring and pseudo-labels. A gap remains, so the out-of-fold gain is an optimistic guide to the test set.
-#
-# **Files:** `fisher_vector_probabilities.npz`, `submission28.csv`; nothing existing is overwritten.
-#
-# **Running it:** no GPU needed, about 3 minutes. It needs scikit-learn, which the CUDA environment (`deepfake_env`) doesn't have: choose the plain Python 3.13 kernel (`C:\Python313\python.exe`), or install scikit-learn in `deepfake_env` first.
-
-
-# %%
-"""Try 29: member F, Fisher vectors + SVM with pseudo-labels; submission28.csv."""
+matplotlib.use("Agg")     # figures are saved to files, never shown in a window
 
 import csv
 import time
@@ -86,13 +20,10 @@ from sklearn.mixture import GaussianMixture
 from sklearn.svm import SVC
 
 
-# %% [markdown]
-# ## Settings and paths
-#
-# `F_WEIGHT` is F's weight relative to one other member. The default is one half: in the test run that gave most of the out-of-fold gain of the full weight (0.9391 against 0.9407, from 0.9338) while changing about half as many test labels (69 against 130), and F is less reliable on the test recordings than on the labelled ones. `INCLUDE_E = True` also adds try 28's linear-spectrogram CNN, once its notebook has been run.
+# F_WEIGHT is F's weight relative to one other member: one half gave most of the out-of-fold gain
+# of full weight while changing about half as many test labels
 
 
-# %%
 # ------------------------------------------------------------
 # paths and settings
 # ------------------------------------------------------------
@@ -100,6 +31,7 @@ F_VERSION = "pseudo"         # F in the submission: "pseudo" or "labelled" (no p
 F_WEIGHT = 0.5               # relative to one other member (1 = the same weight)
 INCLUDE_E = False            # True: also add member E (try 28), weight 1
 
+# the repository root is the first folder (here or above) that holds train.txt
 ROOT_DIR = Path.cwd().resolve()
 if not (ROOT_DIR / "train.txt").exists():
     for parent in (ROOT_DIR, *ROOT_DIR.parents):
@@ -113,8 +45,8 @@ A_SCRIPT = "try08_mask_detection_cnn_swa.py"   # manifests, audio loading, folds
 # output: new files only
 PROBABILITIES = OUTPUT_DIR / "fisher_vector_probabilities.npz"
 FIGURE = OUTPUT_DIR / "fisher_vector_dictionary.png"
-SUBMISSION_FILE = ROOT_DIR / "submission28.csv"
-BASE_SUBMISSION = ROOT_DIR / "submission24.csv"          # the base ensemble, 0.853
+SUBMISSION_FILE = ROOT_DIR / "submissions" / "submission28.csv"
+BASE_SUBMISSION = ROOT_DIR / "submissions" / "submission24.csv"          # the base ensemble, 0.853
 
 # the base ensemble's members: (file, out-of-fold key, AdaBN test key)
 SWA_KEYS = ("out_of_fold_swa", "test_swa_tta_adabn")
@@ -127,7 +59,7 @@ BASE_MEMBERS = {
 E_MEMBER = ("cnn_linear_pseudo_dann_probabilities.npz", *SWA_KEYS)
 
 # frame features
-SAMPLE_RATE = 16_000
+SAMPLE_RATE = 16_000  # every clip is 1 s of 16 kHz audio
 WINDOW, HOP = 512, 160       # 32 ms windows every 10 ms
 BANDS = 40                   # equal-width bands, 0-8 kHz (linear scale: more detail at 3-8 kHz)
 COEFFICIENTS = 24            # spectrum shape per frame (+ 24 for its change over time)
@@ -139,25 +71,25 @@ DICTIONARIES = 3             # dictionaries from different random starts; their 
 DICTIONARY_FRAMES = 150_000  # random frames each dictionary is learned from
 SVM_C = 10.0
 PSEUDO_THRESHOLD = 0.85      # test clips with ensemble P(mask) >= 0.85 or <= 0.15, balanced
-SEED = 42
 
 BLUE, ORANGE, GRAY = "#257de0", "#f47230", "#9a9a9a"
 
 
-# %% [markdown]
-# ## Labels, folds and the base ensemble
-#
-# The manifests, the audio loader and the folds come from try 8's definition cells, so the order of the clips and the folds are the same as every other member's. The four members must reproduce `submission24.csv` exactly.
+# manifests, audio loader and folds from try 8's definitions, so the clip order and folds are
+# every other member's; the four members must reproduce submission24.csv exactly
 
 
-# %%
 # ------------------------------------------------------------
 # labels, folds, saved predictions
 # ------------------------------------------------------------
+# to use exactly the same models, features and test-time augmentation as when a member was trained,
+# the definitions of its training script
 def load_definitions(script_name):
-    """Run a training script's definition cells (up to its 'Load audio' cell) in a namespace."""
+    # run a training script's definition parts (everything above its end-of-definitions marker) in a
+    # namespace
     source = (SCRIPTS_DIR / script_name).read_text(encoding="utf-8")
-    source = source[: source.index("# %% [markdown]\n# ## Load audio")]
+    # everything above the marker line
+    source = source[: source.index("# ===== end of definitions: everything below loads the data and trains =====")]
     namespace = {"__name__": f"definitions of {script_name}"}
     exec(compile(source, script_name, "exec"), namespace)
     return namespace
@@ -185,7 +117,7 @@ def accuracy(probabilities, truth):
 
 
 def log_loss(probabilities, truth):
-    probabilities = np.clip(probabilities, 1e-6, 1 - 1e-6)
+    probabilities = np.clip(probabilities, 1e-6, 1 - 1e-6)  # avoid log(0)
     return float(-np.mean(truth * np.log(probabilities) + (1 - truth) * np.log(1 - probabilities)))
 
 
@@ -199,13 +131,10 @@ print(f"{LABELLED} labelled and {len(test_names)} test clips; submission 24 repr
       f"out of fold {accuracy(base_oof, labels):.4f}")
 
 
-# %% [markdown]
-# ## Frame features
-#
-# Per 10 ms frame: log power in 40 equal-width bands from 0 to 8 kHz, minus the clip's mean (loudness); a cosine transform then summarises the 40 bands in 24 numbers that describe the spectrum's shape (like MFCCs, but on a linear frequency scale). The other 24 numbers are their rate of change over five frames. Near-silent frames are left out, since they say more about the room than about the voice.
+# 48 numbers per 10 ms frame: log power in 40 equal-width bands (0-8 kHz) minus the clip's mean,
+# summarized by a cosine transform into 24 numbers that describe the spectrum's shape
 
 
-# %%
 # ------------------------------------------------------------
 # 48 numbers per frame, for every clip
 # ------------------------------------------------------------
@@ -217,15 +146,17 @@ def linear_filterbank():
 
 
 def clip_frames(audio, filters, window):
-    """(frames, 48) features and (frames, 40) band levels of a clip's non-silent frames."""
+    # (frames, 48) features and (frames, 40) band levels of a clip's non-silent frames
     pieces = np.lib.stride_tricks.sliding_window_view(audio, WINDOW)[::HOP] * window
     power = np.abs(np.fft.rfft(pieces, axis=1)) ** 2
     level = 10 * np.log10(power.sum(axis=1) + 1e-8)
-    loud = level > level.max() - QUIET_LIMIT
+    loud = level > level.max() - QUIET_LIMIT  # silent frames are left out
     bands = np.log(power @ filters.T + 1e-8)
     bands = bands - bands[loud].mean()
+    # cosine transform: the spectrum's shape in 24 numbers
     shape = dct(bands, norm="ortho", axis=1)[:, :COEFFICIENTS]
     padded = np.pad(shape, ((2, 2), (0, 0)), "edge")
+    # regression slope over +-2 frames (delta features)
     change = (2 * (padded[4:] - padded[:-4]) + (padded[3:-1] - padded[1:-3])) / 10
     return np.hstack((shape, change))[loud].astype(np.float32), bands[loud].astype(np.float32)
 
@@ -237,27 +168,18 @@ frames, band_levels = zip(*(clip_frames(m["load_audio"](path), filters, window) 
 print(f"{sum(map(len, frames)):,} frames, {np.mean([len(clip) for clip in frames]):.0f} per clip | {time.time() - start:.0f} s")
 
 
-# %% [markdown]
-# ## The dictionary and the Fisher vectors
-#
-# The mixture model is learned from random frames of the labelled clips, without their labels. For a clip with frames $x_t$ and group memberships $\gamma_{tk}$ (how much frame $t$ belongs to group $k$), the two parts of the Fisher vector are
-#
-# $$u_k = \frac{1}{T\sqrt{w_k}} \sum_t \gamma_{tk}\,\frac{x_t-\mu_k}{\sigma_k} \qquad\qquad v_k = \frac{1}{T\sqrt{2w_k}} \sum_t \gamma_{tk}\left[\frac{(x_t-\mu_k)^2}{\sigma_k^2}-1\right]$$
-#
-# (*u*: shift, *v*: spread; $w_k, \mu_k, \sigma_k$: the group's weight, mean and standard deviation). As usual for Fisher vectors, every number is then replaced by its signed square root, so a few large values don't dominate, and the vector is scaled to length 1. Finally the vectors are centred separately for labelled and test clips.
-#
-# The **RBF kernel** between two clips is close to 1 if their Fisher vectors are nearly the same and falls towards 0 the more they differ. Three dictionaries from different random starts each give a kernel; their average depends less on chance than any single one.
+# the dictionary is a Gaussian mixture learned from random frames of the labelled clips, without
+# their labels
 
 
-# %%
 # ------------------------------------------------------------
 # dictionary (Gaussian mixture), Fisher vectors, kernel
 # ------------------------------------------------------------
-def learn_dictionary(seed):
+def learn_dictionary():
     sample = np.concatenate(frames[:LABELLED])
-    sample = sample[np.random.default_rng(seed).choice(len(sample), DICTIONARY_FRAMES, replace=False)]
+    sample = sample[np.random.default_rng().choice(len(sample), DICTIONARY_FRAMES, replace=False)]
     center, scale = sample.mean(axis=0), sample.std(axis=0)
-    mixture = GaussianMixture(GROUPS, covariance_type="diag", max_iter=40, reg_covar=1e-3, random_state=seed)
+    mixture = GaussianMixture(GROUPS, covariance_type="diag", max_iter=40, reg_covar=1e-3)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")           # 40 iterations are enough for a dictionary
         mixture.fit((sample - center) / scale)
@@ -270,9 +192,12 @@ def fisher_vector(clip, mixture, center, scale):
     count = membership.sum(axis=0)[:, None]
     total, squares = membership.T @ x, membership.T @ (x * x)
     weight, mean, variance = mixture.weights_[:, None], mixture.means_, mixture.covariances_
+    # u_k: the frames' shift from the group's mean
     shift = (total - count * mean) / np.sqrt(variance) / (len(x) * np.sqrt(weight))
+    # v_k: are the frames more or less spread out than the group usually is?
     spread = ((squares - 2 * total * mean + count * mean**2) / variance - count) / (len(x) * np.sqrt(2 * weight))
     vector = np.concatenate((shift.ravel(), spread.ravel()))
+    # signed square root, so a few large values don't dominate
     vector = np.sign(vector) * np.sqrt(np.abs(vector))
     return (vector / np.linalg.norm(vector)).astype(np.float32)
 
@@ -281,25 +206,23 @@ def rbf_kernel(vectors):
     for rows in (slice(0, LABELLED), slice(LABELLED, None)):           # centre each set separately
         vectors[rows] -= vectors[rows].mean(axis=0)
     vectors /= np.linalg.norm(vectors, axis=1, keepdims=True)
+    # RBF kernel exp(-gamma |a - b|^2); for unit vectors |a - b|^2 = 2 - 2 a.b
     gamma = 1.0 / (vectors.shape[1] * vectors.var())
     return np.exp(-gamma * np.clip(2.0 - 2.0 * (vectors @ vectors.T), 0, None)).astype(np.float32)
 
 
 kernel = np.zeros((len(frames), len(frames)), dtype=np.float32)
 for number in range(DICTIONARIES):
-    dictionary = learn_dictionary(SEED + number)
+    dictionary = learn_dictionary()
     kernel += rbf_kernel(np.stack([fisher_vector(clip, *dictionary) for clip in frames])) / DICTIONARIES
     print(f"dictionary {number + 1}/{DICTIONARIES}: {GROUPS} groups, Fisher vectors of {2 * GROUPS * frames[0].shape[1]} "
           f"numbers | {time.time() - start:.0f} s")
 
 
-# %% [markdown]
-# ## What the dictionary shows about masks
-#
-# Every frame of the labelled clips is assigned to its most likely group (last dictionary). Left: the typical spectrum of each group, sorted from dull sounds (bottom) to bright ones (top). Right: how the same sounds change with a mask, as the difference in level between masked and unmasked clips per group and frequency. Blue = quieter with a mask, orange = louder (relative to the clip's overall level). This is the kind of difference the Fisher vectors pass on to the SVM.
+# plot each group's typical spectrum, and how the same sounds change with a mask (masked minus
+# unmasked level per band)
 
 
-# %%
 # ------------------------------------------------------------
 # figure: typical sounds, and their change with a mask
 # ------------------------------------------------------------
@@ -326,18 +249,15 @@ for axis in axes:
     axis.set_xlabel("frequency (kHz)")
     axis.set_ylabel("sound group, dull to bright")
 figure.savefig(FIGURE, dpi=150)
-plt.show()
+plt.close("all")
 print("average change with a mask, over all sounds: "
       + ", ".join(f"{low}-{low + 2} kHz {change[:, low * 5 : low * 5 + 10].mean():+.2f} dB" for low in (0, 2, 4, 6)))
 
 
-# %% [markdown]
-# ## Pseudo-labels
-#
-# The same 1088 test clips as in tries 26–28: submission 24's ensemble is at least 85% sure about them, half *mask*, half *no mask*. F is not part of that ensemble.
+# Pseudo-labels: the 1088 test clips of tries 26-28 (submission 24's ensemble at least 85% sure,
+# half mask, half no mask)
 
 
-# %%
 # ------------------------------------------------------------
 # confident, balanced test clips from submission 24's ensemble
 # ------------------------------------------------------------
@@ -352,15 +272,10 @@ pseudo_rows = LABELLED + pseudo_indices
 print(f"pseudo-labelled clips: {count} mask + {count} no mask = {len(pseudo_indices)}")
 
 
-# %% [markdown]
-# ## Training: 5 folds, with and without pseudo-labels
-#
-# For each fold an SVM is trained on the other four (plus the pseudo-labelled clips) and scores its held-out fold and the test set; the five test scores are averaged. An SVM's score is a distance, not a probability, so a logistic curve with two parameters, fitted on the out-of-fold scores, translates scores into P(mask).
-#
-# **A fair check on the test recordings.** A model trained on a pseudo-labelled clip will of course agree with its label. So these clips are also split into two random halves, and each half is predicted by a model trained on the labelled clips and the *other* half. The share that agrees with the ensemble shows how well F copes with the test recordings.
+# Per fold, an SVM on the Fisher-vector kernel is trained on the other four folds (plus the
+# pseudo-labelled clips) and scores its held-out fold and the test set.
 
 
-# %%
 # ------------------------------------------------------------
 # SVMs on the Fisher vector kernel
 # ------------------------------------------------------------
@@ -370,7 +285,7 @@ def svm_scores(training_rows, training_labels, *scored_rows):
 
 
 def cross_validate(use_pseudo):
-    """(out-of-fold, test) probabilities."""
+    # (out-of-fold, test) probabilities
     extra_rows = pseudo_rows if use_pseudo else np.zeros(0, dtype=int)
     extra_labels = pseudo_labels if use_pseudo else np.zeros(0, dtype=int)
     oof, test = np.zeros(LABELLED), np.zeros(len(test_names))
@@ -380,13 +295,18 @@ def cross_validate(use_pseudo):
                                            np.concatenate((labels[training], extra_labels)), fold_indices, test_rows)
         oof[fold_indices] = held_out
         test += test_scores / len(folds)
+    # an SVM's score is a distance, not a probability: a 2-parameter logistic curve fitted on
+    # the out-of-fold scores turns it into one (Platt scaling)
     curve = LogisticRegression().fit(oof[:, None], labels)
     return curve.predict_proba(oof[:, None])[:, 1], curve.predict_proba(test[:, None])[:, 1]
 
 
+# A fair check on the test recordings: a model trained on a pseudo-labelled clip agrees with its
+# label
 def test_agreement(use_pseudo):
-    """Agreement with the ensemble on its confident test clips, never scoring a clip that was trained on."""
-    half = np.random.default_rng(SEED).integers(0, 2, len(pseudo_rows))
+    # agreement with the ensemble on its confident test clips, never scoring a clip that was trained
+    # on
+    half = np.random.default_rng().integers(0, 2, len(pseudo_rows))
     agree = np.zeros(len(pseudo_rows), dtype=bool)
     for part in (0, 1):
         other = half != part if use_pseudo else np.zeros(len(half), dtype=bool)
@@ -403,15 +323,10 @@ for name, use_pseudo in (("labelled", False), ("pseudo", True)):
     print(f"F, {name:<9} trained | {time.time() - start:.0f} s")
 
 
-# %% [markdown]
-# ## Results: F alone, and how different its mistakes are
-#
-# * **Out of fold**: accuracy on the 9000 labelled clips.
-# * **Agreement on confident test clips**: the fair check described above; on labelled clips the same number is about 0.92.
-# * **Error correlation** with each member: 0 = unrelated mistakes, 1 = the same mistakes.
+# F's out-of-fold accuracy, its agreement on confident test clips (about 0.92 on labelled clips),
+# and its error correlation with each member (0 = unrelated mistakes)
 
 
-# %%
 # ------------------------------------------------------------
 # F with and without pseudo-labels
 # ------------------------------------------------------------
@@ -428,15 +343,10 @@ np.savez(PROBABILITIES, names=np.asarray(test_names), labels=labels, out_of_fold
 print(f"saved {PROBABILITIES.name}")
 
 
-# %% [markdown]
-# ## The ensemble and the submission
-#
-# `submission28.csv` = submission 24's four members (weight 1 each) + F (`F_WEIGHT`), and E if `INCLUDE_E`. The table shows both versions of F at half and full weight: out-of-fold accuracy, the labelled clips fixed and broken, and the test labels that change against submission 24.
-#
-# The labelled clips favour F more than the test set does, because F copes less well with new recordings; that is why half weight is the default. To try another combination, change the settings in this cell and run only this one.
+# submission28.csv = submission 24's four members (weight 1 each) + F (F_WEIGHT), and E if
+# INCLUDE_E; the table shows both versions of F at half and full weight
 
 
-# %%
 # ------------------------------------------------------------
 # base ensemble + F (+ E), submission28.csv
 # ------------------------------------------------------------
@@ -448,7 +358,7 @@ if INCLUDE_E:
 
 
 def add_f(name, weight):
-    """(out-of-fold, test) probabilities of the other members + F."""
+    # (out-of-fold, test) probabilities of the other members + F
     total = len(others_oof) + weight
     return ((np.sum(others_oof, axis=0) + weight * versions[name][0]) / total,
             (np.sum(others_test, axis=0) + weight * versions[name][1]) / total)

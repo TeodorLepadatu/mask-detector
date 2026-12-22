@@ -1,68 +1,9 @@
-# Converted from mask_detection_training.ipynb (try 4).
-# Writes submission4.csv.
-#
-# Every "# %%" line starts one notebook cell, in the notebook's order; "# %% [markdown]"
-# cells hold the notebook's markdown text as comments. The code of every cell is the
-# notebook's code, unchanged. The only addition is the block right below.
-#
-# Run it from the repository root, or from any folder inside it (the code finds the
-# root by looking for train.txt):
-#     python scripts/try04_mask_detection_training.py
-# It also runs cell by cell in VS Code's Interactive Window.
-
-# --- script-only addition (not in the notebook) -------------------------------------
-# Outside Jupyter, draw figures off-screen: plt.show() then doesn't open a window and
-# block the run. The notebook's own savefig calls still save every figure to disk.
-import sys
-import warnings
+# try 4: the residual CNN of try 1, made robust to new speakers and recording channels
+# run: python scripts/try04_mask_detection_training.py
 
 import matplotlib
 
-if "ipykernel" not in sys.modules:
-    matplotlib.use("Agg")
-    warnings.filterwarnings("ignore", message=".*non-interactive.*cannot be shown")
-# -------------------------------------------------------------------------------------
-
-
-# %% [markdown]
-# # Surgical mask detection: try 4, robustness to unseen speakers
-#
-# ### Why the earlier tries plateaued
-# | try | method | local estimate | public test |
-# |---|---|---|---|
-# | 1 | 5-fold ensemble | 0.869 (out-of-fold) | **0.757** |
-# | 2 | single model, 300 + 100 epochs | 0.863 (validation.txt) | 0.730 |
-# | 3 | 5-fold + SpecAugment + weight decay 1e-3 | 0.882 (validation.txt) | 0.744 |
-#
-# The public leaderboard scores 900 clips, so ±1.4% is noise. The real problem is the 12-point gap between local and test accuracy. To measure it, a classifier was trained to tell clips from two splits apart, using simple spectrogram statistics (AUC 0.5 = indistinguishable):
-# * **train vs validation: AUC 0.54.** They come from the same distribution, so `validation.txt` cannot predict the test score.
-# * **train vs test: AUC 0.96**, and still 0.89 after per-clip normalization. The test set most likely contains **different speakers**.
-# * Test clips have less energy above ~4 kHz. That shift correlates 0.61 with the mask effect, so every try over-predicts masks on test (54–59% vs 51% in the labels).
-#
-# ### What changes in try 4 (based on try 1)
-# **Features**
-# * 128 mel bins, with the FFT size raised to 1024; at 512, 26 of the 128 filters would cover one frequency bin or less.
-# * Each clip's overall loudness is normalized (a single number per clip). The spectral shape is kept, because full per-bin normalization removed too much of the mask signal.
-#
-# **Training augmentation**, aimed at speaker and channel differences
-# * frequency warping, a form of vocal tract length perturbation (VTLP) that simulates different voices;
-# * a random spectral tilt and smooth EQ curve, so the absolute high-frequency level is unreliable;
-# * the existing time stretch/shift, plus milder SpecAugment (1 frequency mask + 1 time mask);
-# * weight decay 5e-4, between try 1 (1e-4) and try 3 (1e-3).
-#
-# **Training.** 5-fold CV runs on all 9000 labelled clips (train + validation), and the 5 early-stopped fold models are the final ensemble. Tries 1–3 instead retrained 5 new models on all data for a fixed number of epochs; dropping that step halves the runtime.
-#
-# **Inference.** `submission4.csv` uses the variant chosen by `SUBMISSION_VARIANT`:
-# * `"plain"`: a single pass, as in tries 1–3.
-# * `"tta"` (default): test-time augmentation, averaging 7 shifted, stretched and warped copies of each clip. It rarely hurts, so it's the safe choice when only one submission is possible.
-# * `"tta_adabn"`: TTA + AdaBN, where BatchNorm statistics are recomputed on the test audio (no labels used). This targets the shift directly but changes many labels, so it's a bigger bet.
-# * `"tta_adabn_prior"`: as `tta_adabn`, with the threshold set so the predicted mask fraction matches the training labels (51.2%).
-#
-# Probabilities for every variant are saved to `mask_model_output/test_probabilities.npz`, so a later submission can use a different variant without retraining.
-
-
-# %%
-"""Train a residual CNN ensemble on audio mel-spectrograms and save local predictions."""
+matplotlib.use("Agg")     # figures are saved to files, never shown in a window
 
 import copy
 import csv
@@ -78,15 +19,11 @@ from torch.nn import functional as F
 from torch.utils.data import DataLoader, TensorDataset
 
 
-# %% [markdown]
-# ## Settings and paths
 
-
-# %%
 # ------------------------------------------------------------
 # paths and training settings
 # ------------------------------------------------------------
-# In notebooks, __file__ is unavailable. Locate the workspace by its manifests.
+# the repository root is the first folder (here or above) that holds train.txt
 ROOT_DIR = Path.cwd().resolve()
 if not (ROOT_DIR / "train.txt").exists():
     for parent in (ROOT_DIR, *ROOT_DIR.parents):
@@ -101,7 +38,7 @@ VALIDATION_DIR = ROOT_DIR / "validation" / "validation"
 TEST_DIR = ROOT_DIR / "test" / "test"
 OUTPUT_DIR = ROOT_DIR / "mask_model_output"
 
-SUBMISSION_FILE = ROOT_DIR / "submission4.csv"
+SUBMISSION_FILE = ROOT_DIR / "submissions" / "submission4.csv"
 # which inference variant goes into SUBMISSION_FILE:
 # "plain" | "tta" | "tta_adabn" | "tta_adabn_prior"
 SUBMISSION_VARIANT = "tta"
@@ -112,7 +49,7 @@ CV_PLOT = OUTPUT_DIR / "cv_train_validation.png"
 TEST_PROBABILITIES = OUTPUT_DIR / "test_probabilities.npz"
 
 # features
-SAMPLE_RATE = 16_000
+SAMPLE_RATE = 16_000  # every clip is 1 s of 16 kHz audio
 FFT_SIZE = 1024              # was 512; needed for 128 non-degenerate mel filters
 HOP_SIZE = 160               # 10 ms -> 101 frames per 1 s clip
 MEL_BINS = 128               # was 64
@@ -127,9 +64,7 @@ MIN_LEARNING_RATE = 1e-5
 WEIGHT_DECAY = 5e-4          # try 1: 1e-4, try 3: 1e-3
 ACTIVATION = "leaky_relu"    # "relu" (tries 1-2) | "leaky_relu"
 LOG_EVERY = 5
-SEED = 42
-
-# augmentation (training only)
+SEED = 42                    # fixes the split into folds (the same in every script); nothing else is seeded
 SPEED_RANGE = (0.85, 1.15)   # time stretch
 MAX_SHIFT = 8                # time shift, frames
 WARP_RANGE = (0.90, 1.10)    # frequency warp (VTLP): simulates a different vocal tract
@@ -140,10 +75,10 @@ TIME_MASKS, TIME_MASK_WIDTH = 1, 10
 
 # test-time augmentation views: (speed, shift, frequency warp)
 TTA_VIEWS = [
-    (1.00, 0, 1.00),
-    (1.00, -4, 1.00), (1.00, 4, 1.00),
-    (0.95, 0, 1.00), (1.05, 0, 1.00),
-    (1.00, 0, 0.96), (1.00, 0, 1.04),
+    (1.00, 0, 1.00),  # the clip as it is
+    (1.00, -4, 1.00), (1.00, 4, 1.00),  # shifted by 40 ms either way
+    (0.95, 0, 1.00), (1.05, 0, 1.00),  # 5% slower or faster
+    (1.00, 0, 0.96), (1.00, 0, 1.04),  # voice 4% lower or higher
 ]
 
 # Series colors: training = blue, validation / held-out = orange.
@@ -154,65 +89,44 @@ DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 print(DEVICE)
 
 
-# %% [markdown]
-# ## Audio preparation and mel features
 
-
-# %%
 # ------------------------------------------------------------
 # read manifests and convert audio into mel-spectrograms
 # ------------------------------------------------------------
 def read_manifest(path, has_labels):
-    names = []
-    labels = []
-
+    # file names (and their 0/1 labels) from a manifest: train.txt lines are "name.wav,label",
+    # test.txt lines are just "name.wav"
+    names, labels = [], []
     with path.open("r", newline="", encoding="utf-8-sig") as file:
         for row in csv.reader(file):
             if not row:
-                continue
-
-            name = row[0].strip()
+                continue                      # blank line at the end of the file
+            names.append(row[0].strip())
             if has_labels:
-                try:
-                    label = int(row[1])
-                except (IndexError, ValueError):
-                    if name.lower() in ("name", "filename"):
-                        continue
-                    raise ValueError(f"Invalid label row in {path}: {row}") from None
-
-                if label not in (0, 1):
-                    raise ValueError(f"Expected label 0 or 1, got {label}")
-                labels.append(label)
-
-            names.append(name)
-
-    if not names:
-        raise ValueError(f"No files listed in {path}")
+                labels.append(int(row[1]))
     return names, np.asarray(labels, dtype=np.int64) if has_labels else None
 
 
 def load_audio(path):
     with wave.open(str(path), "rb") as wav_file:
         channels = wav_file.getnchannels()
-        sample_width = wav_file.getsampwidth()
         sample_rate = wav_file.getframerate()
+        # 16-bit PCM samples, scaled to [-1, 1)
         audio = np.frombuffer(
             wav_file.readframes(wav_file.getnframes()), dtype="<i2"
         ).astype(np.float32) / 32768.0
-
-    if sample_width != 2:
-        raise ValueError(f"Expected 16-bit PCM audio: {path}")
-    if audio.size == 0:
-        raise ValueError(f"Audio file is empty: {path}")
+    # stereo is averaged to mono
     if channels > 1:
         audio = audio.reshape(-1, channels).mean(axis=1)
 
+    # other sample rates are resampled by linear interpolation
     if sample_rate != SAMPLE_RATE:
         old_times = np.arange(audio.size) / sample_rate
         new_size = round(audio.size * SAMPLE_RATE / sample_rate)
         new_times = np.arange(new_size) / SAMPLE_RATE
         audio = np.interp(new_times, old_times, audio).astype(np.float32)
 
+    # cut or zero-pad to exactly one second, so every clip has the same size
     if audio.size > SAMPLE_RATE:
         audio = audio[:SAMPLE_RATE]
     elif audio.size < SAMPLE_RATE:
@@ -221,12 +135,15 @@ def load_audio(path):
 
 
 def make_mel_filterbank():
+    # mel scale: m = 2595 log10(1 + f / 700). The bands are equally spaced in mel, so they are
+    # narrow at low frequencies and wide at high ones, roughly like human hearing
     mel_max = 2595.0 * np.log10(1.0 + (SAMPLE_RATE / 2) / 700.0)
     mel_points = np.linspace(0.0, mel_max, MEL_BINS + 2)
     hz_points = 700.0 * (10.0 ** (mel_points / 2595.0) - 1.0)
     frequencies = np.linspace(0.0, SAMPLE_RATE / 2, FFT_SIZE // 2 + 1)
     filters = np.zeros((MEL_BINS, len(frequencies)), dtype=np.float32)
 
+    # each filter is a triangle that rises from one band edge to the centre and falls to the next
     for index in range(MEL_BINS):
         low, center, high = hz_points[index : index + 3]
         rising = (frequencies - low) / max(center - low, 1e-12)
@@ -237,12 +154,17 @@ def make_mel_filterbank():
 
 
 def make_spectrogram(audio, filters):
+    # pad by half a window so the first and last frames are centred on the clip's ends
     padding = FFT_SIZE // 2
     audio = np.pad(audio, (padding, padding), mode="reflect")
+    # overlapping windows of FFT_SIZE samples, one every HOP_SIZE samples
     frames = np.lib.stride_tricks.sliding_window_view(audio, FFT_SIZE)[::HOP_SIZE]
+    # Hann window against spectral leakage, then the FFT
     spectrum = np.fft.rfft(frames * np.hanning(FFT_SIZE), axis=1)
     power = spectrum.real**2 + spectrum.imag**2
-    mel_power = power @ filters.T
+    mel_power = power @ filters.T  # power summed inside each mel band
+    # log compresses the huge range of power values; the floor avoids log(0).
+    # Shape (1, mel bins, frames): one input channel for the CNN
     return np.log(np.maximum(mel_power, 1e-10)).T[np.newaxis].astype(np.float32)
 
 
@@ -256,14 +178,12 @@ def load_spectrograms(directory, names, filters):
     return np.stack(spectrograms)
 
 
-# %% [markdown]
-# ## Stratified cross-validation folds
 
-
-# %%
 # ------------------------------------------------------------
 # split the labelled data into balanced folds
 # ------------------------------------------------------------
+# stratified folds: masked and unmasked clips are dealt out separately, so every fold has the same
+# class balance
 def make_folds(labels):
     rng = np.random.default_rng(SEED)
     folds = [[] for _ in range(FOLDS)]
@@ -277,22 +197,20 @@ def make_folds(labels):
     return [np.asarray(sorted(fold), dtype=np.int64) for fold in folds]
 
 
-# %% [markdown]
-# ## Residual CNN
 
-
-# %%
 # ------------------------------------------------------------
 # residual CNN for classifying a spectrogram
 # ------------------------------------------------------------
+# the activation used everywhere in the CNN; leaky ReLU keeps a small slope (0.01) for
+# negative inputs, so no unit can get stuck at zero
 def make_activation():
     if ACTIVATION == "relu":
         return nn.ReLU(inplace=True)
-    if ACTIVATION == "leaky_relu":
-        return nn.LeakyReLU(0.01, inplace=True)
-    raise ValueError(f"unknown ACTIVATION {ACTIVATION!r}")
+    return nn.LeakyReLU(0.01, inplace=True)                  # "leaky_relu"
 
 
+# Two 3x3 convolutions plus a shortcut (y = F(x) + x), then 2x2 max pooling that halves
+# both the frequency and the time axis. The shortcut makes deeper networks easier to train.
 class ResidualBlock(nn.Module):
     def __init__(self, input_channels, output_channels):
         super().__init__()
@@ -307,6 +225,7 @@ class ResidualBlock(nn.Module):
         if input_channels == output_channels:
             self.skip = nn.Identity()
         else:
+            # a 1x1 convolution matches the channel count when it changes
             self.skip = nn.Sequential(
                 nn.Conv2d(input_channels, output_channels, 1, bias=False),
                 nn.BatchNorm2d(output_channels),
@@ -341,33 +260,29 @@ class MaskCNN(nn.Module):
         return self.classifier(self.features(inputs)).squeeze(1)
 
 
-# %% [markdown]
-# ## Augmentation
-#
-# All augmentations are redrawn for every clip in every batch:
-# 1. **Tilt/EQ** (in log-power units, before normalization): adds a random straight line across the mel axis plus a smooth random curve, made of 3 cosine components. This imitates a different microphone or channel, and the high-frequency level differences between train and test.
-# 2. **Time stretch/shift and frequency warp**, done in one resampling step. The warp stretches or squeezes the mel axis by 0.9 to 1.1×, moving formants and harmonics up or down the way a different vocal tract length would.
-# 3. **SpecAugment**: 1 frequency band (up to 12 of 128 mel bins) and 1 time span (up to 10 frames) set to the mean.
+# all augmentations are drawn anew for every clip in every batch
 
 
-# %%
 # ------------------------------------------------------------
 # augmentation helpers
 # ------------------------------------------------------------
 def random_eq(batch_size, mel_bins, device):
-    """Random spectral tilt + smooth EQ curve, shape (batch, 1, mel_bins, 1), log units."""
+    # random spectral tilt + smooth EQ curve, shape (batch, 1, mel_bins, 1), log units
+    # position along the mel axis, from -0.5 (lowest band) to 0.5 (highest)
     position = torch.linspace(-0.5, 0.5, mel_bins, device=device).view(1, -1)
     tilt = torch.empty(batch_size, 1, device=device).uniform_(-TILT_RANGE, TILT_RANGE)
-    gain = tilt * position
+    gain = tilt * position  # a straight line: louder highs and quieter lows, or the reverse
+    # plus 3 cosines of growing frequency and shrinking amplitude: a smooth random EQ curve
     for k in (1, 2, 3):
         amplitude = torch.empty(batch_size, 1, device=device).uniform_(-EQ_AMPLITUDE, EQ_AMPLITUDE) / k
         phase = torch.rand(batch_size, 1, device=device) * 2 * np.pi
         gain = gain + amplitude * torch.cos(np.pi * k * (position + 0.5) + phase)
+    # added to the log power, i.e. a gain in every band
     return gain.view(batch_size, 1, mel_bins, 1)
 
 
 def warp_spectrograms(spectrograms, speed=None, shift=None, freq_scale=None):
-    """Time stretch + time shift + frequency warp in a single grid_sample."""
+    # time stretch + time shift + frequency warp in a single grid_sample
     batch_size, _, mel_bins, frames = spectrograms.shape
     device = spectrograms.device
 
@@ -378,6 +293,7 @@ def warp_spectrograms(spectrograms, speed=None, shift=None, freq_scale=None):
     if freq_scale is None:
         freq_scale = torch.empty(batch_size, device=device).uniform_(*WARP_RANGE)
 
+    # one value for the whole batch, or one per clip
     def per_clip(value):
         value = torch.as_tensor(value, dtype=torch.float32, device=device).view(-1)
         return value.expand(batch_size).view(-1, 1)
@@ -387,6 +303,7 @@ def warp_spectrograms(spectrograms, speed=None, shift=None, freq_scale=None):
     mel_axis = torch.arange(mel_bins, device=device).float().view(1, -1)
     source_time = (time_axis - shift) * speed                     # (batch, frames)
     source_mel = mel_axis / freq_scale                            # (batch, mel_bins)
+    # grid_sample reads the input at these positions, given in [-1, 1]
     x_grid = (2.0 * source_time / max(frames - 1, 1) - 1.0).view(batch_size, 1, frames)
     y_grid = (2.0 * source_mel / max(mel_bins - 1, 1) - 1.0).view(batch_size, mel_bins, 1)
     grid = torch.stack(
@@ -397,7 +314,7 @@ def warp_spectrograms(spectrograms, speed=None, shift=None, freq_scale=None):
 
 
 def spec_augment(spectrograms):
-    """SpecAugment: mask random mel bands and time spans, independently per clip."""
+    # SpecAugment: mask random mel bands and time spans, independently per clip
     batch_size, _, mel_bins, frames = spectrograms.shape
     device = spectrograms.device
     keep = torch.ones_like(spectrograms, dtype=torch.bool)
@@ -417,30 +334,26 @@ def spec_augment(spectrograms):
 
 
 def augment_batch(raw, mean, std):
-    """Full training augmentation: raw log-mel batch (on DEVICE) -> model input."""
+    # full training augmentation: raw log-mel batch (on DEVICE) -> model input
+    # (the EQ is added in log power before normalization; warps and masks after it)
     raw = raw + random_eq(raw.shape[0], raw.shape[2], raw.device)
     return spec_augment(warp_spectrograms((raw - mean) / std))
 
 
-# %% [markdown]
-# ## Plots
 
-
-# %%
 # ------------------------------------------------------------
 # plotting helpers
 # ------------------------------------------------------------
 def plot_augmentation_examples(features, labels, mean, std, file_path):
-    """Two clips per class: the original next to each augmentation."""
-    generator = np.random.default_rng(SEED)
+    # two clips per class: the original next to each augmentation
+    generator = np.random.default_rng()
     rows = []
     for label in (0, 1):
         candidates = np.flatnonzero(labels.numpy() == label)
         rows.extend((int(index), label) for index in generator.choice(candidates, 2, replace=False))
 
     mean, std = mean.cpu(), std.cpu()
-    torch.manual_seed(SEED)
-    fixed_eq = random_eq(1, MEL_BINS, "cpu")
+    fixed_eq = random_eq(1, MEL_BINS, "cpu")  # one EQ curve, the same for every row of the plot
     norm = lambda raw: (raw - mean) / std
     settings = [
         ("original", lambda raw: norm(raw)),
@@ -475,12 +388,11 @@ def plot_augmentation_examples(features, labels, mean, std, file_path):
     figure.colorbar(plot, ax=axes, label="normalized log-mel power", shrink=0.6)
     figure.suptitle("Training augmentation", fontsize=13)
     figure.savefig(file_path, dpi=130)
-    plt.show()
+    plt.close("all")
 
 
 def plot_eq_curves(file_path, count=12):
-    """Random tilt/EQ gain curves, in dB, as applied to the spectrogram."""
-    torch.manual_seed(SEED)
+    # random tilt/EQ gain curves, in dB, as applied to the spectrogram
     gains_db = random_eq(count, MEL_BINS, "cpu")[:, 0, :, 0].numpy() * 10 / np.log(10)
     figure, axis = plt.subplots(figsize=(8, 4), constrained_layout=True)
     for curve in gains_db:
@@ -493,11 +405,11 @@ def plot_eq_curves(file_path, count=12):
     for side in ("top", "right"):
         axis.spines[side].set_visible(False)
     figure.savefig(file_path, dpi=150)
-    plt.show()
+    plt.close("all")
 
 
 def plot_histories(histories, series, title, file_path, marker_epoch=None, marker_label=None):
-    """Loss and accuracy side by side: thin line per run, bold line for the mean."""
+    # loss and accuracy side by side: thin line per run, bold line for the mean
     max_epochs = max(len(history["train_loss"]) for history in histories)
     epochs = np.arange(1, max_epochs + 1)
     figure, axes = plt.subplots(1, 2, figsize=(14, 5), constrained_layout=True)
@@ -527,19 +439,12 @@ def plot_histories(histories, series, title, file_path, marker_epoch=None, marke
     axes[0].legend(frameon=False)
     figure.suptitle(title, fontsize=13)
     figure.savefig(file_path, dpi=150)
-    plt.show()
+    plt.close("all")
 
 
-# %% [markdown]
-# ## Training, evaluation, and inference
-#
-# Prediction has three variants:
-# * `predict`: a single pass, as in tries 1–3;
-# * `predict_tta`: the average over the `TTA_VIEWS` copies;
-# * `adapt_batchnorm` (AdaBN): returns a copy of the model whose BatchNorm statistics are recomputed on the given unlabelled clips. The network was trained with BatchNorm statistics from the training speakers. Re-estimating them on the test audio lets the model adjust to the test distribution's feature levels without using any labels.
+# prediction comes in three variants
 
 
-# %%
 # ------------------------------------------------------------
 # training, evaluation, and inference
 # ------------------------------------------------------------
@@ -582,13 +487,14 @@ def evaluate(model, loader, loss_function, mean, std):
             total_loss += loss_function(logits, labels).item() * labels.size(0)
             correct += ((logits >= 0) == labels.bool()).sum().item()
             total += labels.size(0)
+            # sigmoid turns the logit into the probability of a mask
             probabilities.extend(torch.sigmoid(logits).cpu().numpy())
 
     return total_loss / total, correct / total, np.asarray(probabilities)
 
 
 def predict(model, spectrograms, mean, std, view=None):
-    """Probabilities for one view; view = (speed, shift, freq_scale) or None."""
+    # probabilities for one view; view = (speed, shift, freq_scale) or None
     model.eval()
     loader = DataLoader(TensorDataset(spectrograms), batch_size=BATCH_SIZE, shuffle=False)
     predictions = []
@@ -596,7 +502,7 @@ def predict(model, spectrograms, mean, std, view=None):
     with torch.no_grad():
         for (batch,) in loader:
             batch = (batch.to(DEVICE) - mean) / std
-            if view is not None and view != (1.0, 0, 1.0):
+            if view is not None and view != (1.0, 0, 1.0):  # the identity view needs no resampling
                 batch = warp_spectrograms(batch, *view)
             predictions.extend(torch.sigmoid(model(batch)).cpu().numpy())
 
@@ -604,21 +510,25 @@ def predict(model, spectrograms, mean, std, view=None):
 
 
 def predict_tta(model, spectrograms, mean, std):
+    # test-time augmentation: the average over shifted, stretched and warped copies
     return np.mean([predict(model, spectrograms, mean, std, view) for view in TTA_VIEWS], axis=0)
 
 
 def adapt_batchnorm(model, spectrograms, mean, std):
-    """AdaBN: copy of the model with BatchNorm statistics re-estimated on these clips."""
+    # AdaBN: copy of the model with BatchNorm statistics re-estimated on these clips
     adapted = copy.deepcopy(model)
     adapted.eval()
     for module in adapted.modules():
         if isinstance(module, nn.BatchNorm2d):
+            # forget the training statistics and recompute them from these clips (no labels used);
+            # the learned weights stay the same
             module.reset_running_stats()
             module.momentum = None          # cumulative average over all batches
             module.train()
     loader = DataLoader(TensorDataset(spectrograms), batch_size=BATCH_SIZE, shuffle=False)
     with torch.no_grad():
         for (batch,) in loader:
+            # forward passes only update the BatchNorm statistics
             adapted((batch.to(DEVICE) - mean) / std)
     adapted.eval()
     return adapted
@@ -630,6 +540,8 @@ def normalization_stats(features):
     return mean, std
 
 
+# Binary cross-entropy on the logit. pos_weight = (unmasked clips) / (masked clips) gives
+# both classes the same total weight, so a small class imbalance doesn't bias the model.
 def make_loss_function(labels):
     class_counts = torch.bincount(labels.long(), minlength=2).float()
     positive_weight = (class_counts[0] / class_counts[1]).to(DEVICE)
@@ -652,20 +564,17 @@ def new_history():
     )}
 
 
+# fraction of clips whose thresholded probability equals the label
 def accuracy(probabilities, labels, threshold=0.5):
     return float(np.mean((probabilities >= threshold) == labels.numpy()))
 
 
-# %% [markdown]
-# ## Load audio and plot the augmentation
+# ===== end of definitions: everything below loads the data and trains =====
 
 
-# %%
 # ------------------------------------------------------------
 # load every split once and show what the augmentation does
 # ------------------------------------------------------------
-torch.manual_seed(SEED)
-np.random.seed(SEED)
 OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 
 train_names, train_labels = read_manifest(TRAIN_LABELS, has_labels=True)
@@ -673,13 +582,12 @@ validation_names, validation_labels = read_manifest(VALIDATION_LABELS, has_label
 test_names, _ = read_manifest(TEST_NAMES, has_labels=False)
 
 filters = make_mel_filterbank()
-assert (filters.sum(axis=1) > 0).all(), "empty mel filter: raise FFT_SIZE or lower MEL_BINS"
 
 
 def load_split(directory, names):
     features = torch.from_numpy(load_spectrograms(directory, names, filters))
-    # Per-clip loudness normalization: remove each clip's overall level (one
-    # number per clip). Spectral shape, which carries the mask cue, is kept.
+    # per-clip loudness normalization: subtract each clip's mean log power (one number per
+    # clip). The spectral shape, which carries the mask cue, is kept.
     return features - features.mean(dim=(1, 2, 3), keepdim=True)
 
 
@@ -697,17 +605,9 @@ plot_augmentation_examples(
 plot_eq_curves(EQ_PLOT)
 
 
-# %% [markdown]
-# ## 5-fold cross-validation on all 9000 labelled clips
-#
-# `train.txt` and `validation.txt` are combined: they come from the same distribution, so keeping `validation.txt` separate gained nothing. Each fold trains on 7200 clips, validates on the other 1800, and keeps the weights with the lowest validation loss (patience 15).
-#
-# There is no refit step: **the 5 fold models are the final ensemble**. Each one predicts the test set three ways (plain, TTA, and TTA after AdaBN on the test audio). Every model in the ensemble has been early-stopped and scored on clips it never trained on.
-#
-# The out-of-fold accuracy covers all 9000 clips, but it measures seen speakers only and will be well above the leaderboard score. The more useful number is the **predicted mask fraction on test** for each variant, as a check on the over-predicted masks (51.2% in the labels).
+# train.txt and validation.txt are combined (they come from the same speakers)
 
 
-# %%
 # ------------------------------------------------------------
 # 5-fold CV on train + validation; the fold models predict the test set
 # ------------------------------------------------------------
@@ -723,7 +623,6 @@ start = time.time()
 print(f"{FOLDS}-fold CV on {len(all_labels)} clips")
 
 for fold_number, fold_indices in enumerate(folds, start=1):
-    torch.manual_seed(SEED + fold_number)
     training_indices = np.setdiff1d(all_indices, fold_indices)
     fold_training_features = all_features[training_indices]
     fold_training_labels = all_labels[training_indices]
@@ -779,13 +678,14 @@ for fold_number, fold_indices in enumerate(folds, start=1):
     model.load_state_dict(best_state)
     torch.save(
         {"model_state": best_state, "mean": mean.cpu(), "std": std.cpu(),
+         # the folds are saved, so later scripts can check theirs match
          "best_epoch": best_epoch, "fold_indices": fold_indices,
          "mel_bins": MEL_BINS, "fft_size": FFT_SIZE, "activation": ACTIVATION},
         OUTPUT_DIR / f"fold_model_{fold_number}.pt",
     )
     test_predictions["plain"].append(predict(model, test_features, mean, std))
     test_predictions["tta"].append(predict_tta(model, test_features, mean, std))
-    test_predictions["tta_adabn"].append(predict_tta(
+    test_predictions["tta_adabn"].append(predict_tta(  # AdaBN on the test audio, then TTA
         adapt_batchnorm(model, test_features, mean, std), test_features, mean, std
     ))
     fold_histories.append(history)
@@ -813,18 +713,16 @@ plot_histories(
 )
 
 
-# %% [markdown]
-# ## Write the submission
-#
-# The 5 models' probabilities are averaged for each inference variant. The variant named in `SUBMISSION_VARIANT` goes into `submission4.csv`. The summary below shows how far the others would differ, to help choose the next submission. All variants' probabilities are saved for later use.
+# The 5 models' probabilities are averaged for each inference variant; SUBMISSION_VARIANT
+# picks the one written to submission4.csv. All variants are saved for later scripts.
 
 
-# %%
 # ------------------------------------------------------------
 # average the 5 models and write the chosen variant to submission4.csv
 # ------------------------------------------------------------
 prior = all_labels.mean().item()
 probabilities = {variant: np.mean(values, axis=0) for variant, values in test_predictions.items()}
+# threshold at which the predicted mask fraction equals the labelled one (51.2%)
 prior_threshold = float(np.quantile(probabilities["tta_adabn"], 1.0 - prior))
 variants = {
     "plain": (probabilities["plain"], 0.5),
@@ -832,7 +730,6 @@ variants = {
     "tta_adabn": (probabilities["tta_adabn"], 0.5),
     "tta_adabn_prior": (probabilities["tta_adabn"], prior_threshold),
 }
-assert SUBMISSION_VARIANT in variants, f"unknown SUBMISSION_VARIANT {SUBMISSION_VARIANT!r}"
 predictions = {name: (values >= threshold).astype(int) for name, (values, threshold) in variants.items()}
 
 chosen = predictions[SUBMISSION_VARIANT]

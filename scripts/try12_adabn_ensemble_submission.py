@@ -1,14 +1,6 @@
-# Not converted from a notebook. submission16.csv (try 12) is submission 14's four-member
-# ensemble (members A, B, C, D, 1/4 each), but using each member's AdaBN test
-# probabilities instead of the plain TTA ones. No retraining: tries 7b, 8, 9 and 11 already
-# saved both versions in mask_model_output/*_probabilities.npz.
-#
-# AdaBN: before predicting the test set, each fold model's BatchNorm running mean/variance
-# are recomputed on the 3000 unlabelled test clips (adapt_batchnorm in those notebooks), so
-# features are normalised with test-set statistics rather than training-set ones.
-#
-# Run it after tries 7b, 8, 9 and 11, from the repository root or any folder inside it:
-#     python scripts/try12_adabn_ensemble_submission.py
+# try 12: the four-member ensemble of submission 14 (A, B, C, D, 1/4 each), with each member's AdaBN
+# test probabilities instead of the plain TTA ones
+# run: python scripts/try12_adabn_ensemble_submission.py
 
 import csv
 from pathlib import Path
@@ -22,7 +14,7 @@ if not (ROOT_DIR / "train.txt").exists():
             ROOT_DIR = parent
             break
 OUTPUT_DIR = ROOT_DIR / "mask_model_output"
-SUBMISSION_FILE = ROOT_DIR / "submission16.csv"
+SUBMISSION_FILE = ROOT_DIR / "submissions" / "submission16.csv"
 
 # member: (probabilities file, key of the TTA + AdaBN test probabilities, key of plain TTA)
 MEMBERS = {
@@ -41,15 +33,14 @@ for member, (file_name, adabn_key, plain_key) in MEMBERS.items():
     saved = np.load(OUTPUT_DIR / file_name)
     if names is None:
         names = saved["names"]
-    elif not np.array_equal(names, saved["names"]):
-        raise ValueError(f"{file_name}: test clips are in a different order")
+    assert np.array_equal(names, saved["names"]), f"{file_name}: test clips in another order"
     adabn.append(saved[adabn_key])
     plain.append(saved[plain_key])
     changed = ((saved[adabn_key] >= 0.5) != (saved[plain_key] >= 0.5)).sum()
     print(f"{member:34s} mask fraction {np.mean(saved[plain_key] >= 0.5):.3f} -> "
           f"{np.mean(saved[adabn_key] >= 0.5):.3f} with AdaBN, {changed} labels changed")
 
-labels = (np.mean(adabn, axis=0) >= 0.5).astype(int)
+labels = (np.mean(adabn, axis=0) >= 0.5).astype(int)          # equal weights, threshold 0.5
 plain_labels = (np.mean(plain, axis=0) >= 0.5).astype(int)
 print(f"ensemble: {np.sum(labels != plain_labels)} labels differ from submission 14 "
       f"({np.sum((plain_labels == 1) & (labels == 0))} mask -> no mask, "

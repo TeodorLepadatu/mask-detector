@@ -1,43 +1,10 @@
-# Converted from mask_detection_training.ipynb as of git commit 63a9bce (try 2).
-# Writes submission.csv, renamed by hand to submission2.csv.
-#
-# Every "# %%" line starts one notebook cell, in the notebook's order; "# %% [markdown]"
-# cells hold the notebook's markdown text as comments. The code of every cell is the
-# notebook's code, unchanged. The only addition is the block right below.
-#
-# Run it from the repository root, or from any folder inside it (the code finds the
-# root by looking for train.txt):
-#     python scripts/try02_mask_detection_training.py
-# It also runs cell by cell in VS Code's Interactive Window.
-
-# --- script-only addition (not in the notebook) -------------------------------------
-# Outside Jupyter, draw figures off-screen: plt.show() then doesn't open a window and
-# block the run. The notebook's own savefig calls still save every figure to disk.
-import sys
-import warnings
+# try 2: one CNN, 300 epochs on train.txt (watching validation.txt), then 100 more on train +
+# validation
+# run: python scripts/try02_mask_detection_training.py
 
 import matplotlib
 
-if "ipykernel" not in sys.modules:
-    matplotlib.use("Agg")
-    warnings.filterwarnings("ignore", message=".*non-interactive.*cannot be shown")
-# -------------------------------------------------------------------------------------
-
-
-# %% [markdown]
-# # Surgical mask detection: single model
-#
-# The features, residual CNN, augmentation, loss, and optimizer are the same as before. The only change is the training schedule: one model instead of a cross-validated ensemble. Every weight is initialized from scratch, with no pretrained model.
-#
-# 1. **Phase 1** trains on `train.txt` (8000 clips) for 300 epochs and reports validation metrics on `validation.txt` (1000 clips) after each epoch.
-# 2. **Phase 2** continues training the same model for 100 more epochs on train and validation combined (9000 clips).
-# 3. The phase-2 model predicts the test set and writes `submission.csv`.
-#
-# Plots are saved to `mask_model_output/` and shown inline. Run the cells in order. Each phase is in its own cell, so a phase can be rerun without reloading the audio.
-
-
-# %%
-"""Train a residual CNN on audio mel-spectrograms and save local predictions."""
+matplotlib.use("Agg")     # figures are saved to files, never shown in a window
 
 import csv
 import time
@@ -52,15 +19,12 @@ from torch.nn import functional as F
 from torch.utils.data import DataLoader, TensorDataset
 
 
-# %% [markdown]
-# ## Settings and paths
 
 
-# %%
 # ------------------------------------------------------------
 # paths and training settings
 # ------------------------------------------------------------
-# In notebooks, __file__ is unavailable. Locate the workspace by its manifests.
+# the repository root is the first folder (here or above) that holds train.txt
 ROOT_DIR = Path.cwd().resolve()
 if not (ROOT_DIR / "train.txt").exists():
     for parent in (ROOT_DIR, *ROOT_DIR.parents):
@@ -74,7 +38,7 @@ TRAIN_DIR = ROOT_DIR / "train" / "train"
 VALIDATION_DIR = ROOT_DIR / "validation" / "validation"
 TEST_DIR = ROOT_DIR / "test" / "test"
 OUTPUT_DIR = ROOT_DIR / "mask_model_output"
-SUBMISSION_FILE = ROOT_DIR / "submission.csv"
+SUBMISSION_FILE = ROOT_DIR / "submissions" / "submission.csv"
 
 AUGMENTATION_PLOT = OUTPUT_DIR / "augmentation_examples.png"
 PHASE1_PLOT = OUTPUT_DIR / "phase1_train_validation.png"
@@ -83,11 +47,13 @@ PHASE1_LAST_MODEL = OUTPUT_DIR / "phase1_last.pt"
 PHASE1_BEST_MODEL = OUTPUT_DIR / "phase1_best_validation.pt"
 FINAL_MODEL = OUTPUT_DIR / "final_model.pt"
 
-SAMPLE_RATE = 16_000
+SAMPLE_RATE = 16_000  # every clip is 1 s of 16 kHz audio
 FFT_SIZE = 512
-HOP_SIZE = 160
+HOP_SIZE = 160  # 10 ms between frames, so 101 frames per clip
 MEL_BINS = 64
 BATCH_SIZE = 64
+# try 2 trains a single model in two phases instead of 5 folds: phase 1 on train.txt only, watching
+# validation.txt every epoch to see how long training helps
 EPOCHS = 300                 # phase 1: train only, monitored on validation
 FINETUNE_EPOCHS = 100        # phase 2: train + validation
 LEARNING_RATE = 1e-3         # phase 1 peak LR (cosine -> MIN_LEARNING_RATE)
@@ -95,9 +61,9 @@ FINETUNE_LEARNING_RATE = 3e-4  # phase 2 peak LR (cosine -> MIN_LEARNING_RATE)
 MIN_LEARNING_RATE = 1e-5
 WEIGHT_DECAY = 1e-4
 LOG_EVERY = 5                # print a progress line every N epochs
-SEED = 42
 
-# Series colors: training = blue, validation / held-out = orange.
+# lets do some actual plotting
+# colours of the training and validation curves in the plots
 TRAIN_COLOR = "#257de0"
 VALIDATION_COLOR = "#f47230"
 
@@ -105,65 +71,44 @@ DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 print(DEVICE)
 
 
-# %% [markdown]
-# ## Audio preparation and mel features
-
-
-# %%
 # ------------------------------------------------------------
 # read manifests and convert audio into mel-spectrograms
 # ------------------------------------------------------------
 def read_manifest(path, has_labels):
-    names = []
-    labels = []
-
+    # file names (and their 0/1 labels) from a manifest: train.txt lines are "name.wav,label",
+    # test.txt lines are just "name.wav"
+    names, labels = [], []
     with path.open("r", newline="", encoding="utf-8-sig") as file:
         for row in csv.reader(file):
             if not row:
-                continue
-
-            name = row[0].strip()
+                continue                      # blank line at the end of the file
+            names.append(row[0].strip())
             if has_labels:
-                try:
-                    label = int(row[1])
-                except (IndexError, ValueError):
-                    if name.lower() in ("name", "filename"):
-                        continue
-                    raise ValueError(f"Invalid label row in {path}: {row}") from None
-
-                if label not in (0, 1):
-                    raise ValueError(f"Expected label 0 or 1, got {label}")
-                labels.append(label)
-
-            names.append(name)
-
-    if not names:
-        raise ValueError(f"No files listed in {path}")
+                labels.append(int(row[1]))
     return names, np.asarray(labels, dtype=np.int64) if has_labels else None
 
 
 def load_audio(path):
     with wave.open(str(path), "rb") as wav_file:
         channels = wav_file.getnchannels()
-        sample_width = wav_file.getsampwidth()
         sample_rate = wav_file.getframerate()
+        # 16-bit PCM samples, scaled to [-1, 1)
         audio = np.frombuffer(
             wav_file.readframes(wav_file.getnframes()), dtype="<i2"
         ).astype(np.float32) / 32768.0
 
-    if sample_width != 2:
-        raise ValueError(f"Expected 16-bit PCM audio: {path}")
-    if audio.size == 0:
-        raise ValueError(f"Audio file is empty: {path}")
+    # stereo is averaged to mono
     if channels > 1:
         audio = audio.reshape(-1, channels).mean(axis=1)
 
+    # other sample rates are resampled by linear interpolation
     if sample_rate != SAMPLE_RATE:
         old_times = np.arange(audio.size) / sample_rate
         new_size = round(audio.size * SAMPLE_RATE / sample_rate)
         new_times = np.arange(new_size) / SAMPLE_RATE
         audio = np.interp(new_times, old_times, audio).astype(np.float32)
 
+    # cut or zero-pad to exactly one second, so every clip has the same size
     if audio.size > SAMPLE_RATE:
         audio = audio[:SAMPLE_RATE]
     elif audio.size < SAMPLE_RATE:
@@ -172,12 +117,15 @@ def load_audio(path):
 
 
 def make_mel_filterbank():
+    # mel scale: m = 2595 log10(1 + f / 700). The bands are equally spaced in mel, so they are
+    # narrow at low frequencies and wide at high ones, roughly like human hearing
     mel_max = 2595.0 * np.log10(1.0 + (SAMPLE_RATE / 2) / 700.0)
     mel_points = np.linspace(0.0, mel_max, MEL_BINS + 2)
     hz_points = 700.0 * (10.0 ** (mel_points / 2595.0) - 1.0)
     frequencies = np.linspace(0.0, SAMPLE_RATE / 2, FFT_SIZE // 2 + 1)
     filters = np.zeros((MEL_BINS, len(frequencies)), dtype=np.float32)
 
+    # each filter is a triangle that rises from one band edge to the centre and falls to the next
     for index in range(MEL_BINS):
         low, center, high = hz_points[index : index + 3]
         rising = (frequencies - low) / max(center - low, 1e-12)
@@ -188,12 +136,17 @@ def make_mel_filterbank():
 
 
 def make_spectrogram(audio, filters):
+    # pad by half a window so the first and last frames are centred on the clip's ends
     padding = FFT_SIZE // 2
     audio = np.pad(audio, (padding, padding), mode="reflect")
+    # overlapping windows of FFT_SIZE samples, one every HOP_SIZE samples
     frames = np.lib.stride_tricks.sliding_window_view(audio, FFT_SIZE)[::HOP_SIZE]
+    # Hann window against spectral leakage, then the FFT
     spectrum = np.fft.rfft(frames * np.hanning(FFT_SIZE), axis=1)
     power = spectrum.real**2 + spectrum.imag**2
-    mel_power = power @ filters.T
+    mel_power = power @ filters.T  # power summed inside each mel band
+    # log compresses the huge range of power values; the floor avoids log(0).
+    # Shape (1, mel bins, frames): one input channel for the CNN
     return np.log(np.maximum(mel_power, 1e-10)).T[np.newaxis].astype(np.float32)
 
 
@@ -207,14 +160,11 @@ def load_spectrograms(directory, names, filters):
     return np.stack(spectrograms)
 
 
-# %% [markdown]
-# ## Residual CNN
-
-
-# %%
 # ------------------------------------------------------------
 # residual CNN for classifying a spectrogram
 # ------------------------------------------------------------
+# Two 3x3 convolutions plus a shortcut (y = F(x) + x), then 2x2 max pooling that halves
+# both the frequency and the time axis. The shortcut makes deeper networks easier to train.
 class ResidualBlock(nn.Module):
     def __init__(self, input_channels, output_channels):
         super().__init__()
@@ -229,6 +179,7 @@ class ResidualBlock(nn.Module):
         if input_channels == output_channels:
             self.skip = nn.Identity()
         else:
+            # a 1x1 convolution matches the channel count when it changes
             self.skip = nn.Sequential(
                 nn.Conv2d(input_channels, output_channels, 1, bias=False),
                 nn.BatchNorm2d(output_channels),
@@ -263,21 +214,18 @@ class MaskCNN(nn.Module):
         return self.classifier(self.features(inputs)).squeeze(1)
 
 
-# %% [markdown]
-# ## Augmentation and plots
-#
-# The augmentation is unchanged: a random time stretch (speed 0.85 to 1.15) and a time shift of up to ±8 frames, both applied to the normalized spectrogram. `speed` and `shift` can also be passed in explicitly, which the example plot uses to label each panel.
 
-
-# %%
 # ------------------------------------------------------------
 # spectrogram augmentation and plotting helpers
 # ------------------------------------------------------------
+# the augmentation is the one of try 1: a random time stretch (speed 0.85 to 1.15) and a time shift
+# of up to 8 frames, applied to the normalized spectrogram
+
 def augment_spectrograms(spectrograms, speed=None, shift=None):
     batch_size, _, mel_bins, frames = spectrograms.shape
     device = spectrograms.device
 
-    # Stretch/squeeze time slightly and shift the utterance along the time axis.
+    # stretch/squeeze time slightly and shift the utterance along the time axis.
     if speed is None:
         speed = torch.empty(batch_size, device=device).uniform_(0.85, 1.15)
     if shift is None:
@@ -298,15 +246,15 @@ def augment_spectrograms(spectrograms, speed=None, shift=None):
         spectrograms, grid, padding_mode="zeros", align_corners=True
     )
 
-
 def plot_augmentation_examples(features, labels, mean, std, file_path):
-    """Show two clips per class: the original next to three augmented versions."""
-    generator = np.random.default_rng(SEED)
+    # show two clips per class: the original next to three augmented versions
     rows = []
     for label in (0, 1):
         candidates = np.flatnonzero(labels.numpy() == label)
-        rows.extend((int(index), label) for index in generator.choice(candidates, 2, replace=False))
+        # two random clips of this class
+        rows.extend((int(index), label) for index in np.random.choice(candidates, 2, replace=False))
 
+    # the original, then the slowest, a shifted and the fastest version
     settings = [(None, None), (0.85, -8), (1.00, 8), (1.15, 0)]
     mean, std = mean.cpu(), std.cpu()
     figure, axes = plt.subplots(
@@ -338,11 +286,11 @@ def plot_augmentation_examples(features, labels, mean, std, file_path):
     figure.colorbar(plot, ax=axes, label="normalized log-mel power", shrink=0.6)
     figure.suptitle("Training augmentation: random time stretch + shift", fontsize=13)
     figure.savefig(file_path, dpi=150)
-    plt.show()
+    plt.close("all")
 
 
 def plot_history(history, series, title, file_path, mark_best=False):
-    """Loss and accuracy side by side, one line per split."""
+    # loss and accuracy side by side, one line per split
     epochs = np.arange(1, len(history["train_loss"]) + 1)
     figure, (loss_axis, accuracy_axis) = plt.subplots(
         1, 2, figsize=(14, 5), constrained_layout=True
@@ -362,6 +310,7 @@ def plot_history(history, series, title, file_path, mark_best=False):
             axis.spines[side].set_visible(False)
 
     if mark_best:
+        # mark the epochs with the lowest validation loss and the highest validation accuracy
         best_loss_epoch = int(np.argmin(history["validation_loss"])) + 1
         best_accuracy_epoch = int(np.argmax(history["validation_accuracy"])) + 1
         loss_axis.axvline(best_loss_epoch, color="#666666", linestyle=":", linewidth=1)
@@ -386,14 +335,9 @@ def plot_history(history, series, title, file_path, mark_best=False):
     accuracy_axis.set_title("Accuracy")
     figure.suptitle(title, fontsize=13)
     figure.savefig(file_path, dpi=150)
-    plt.show()
+    plt.close("all")
 
 
-# %% [markdown]
-# ## Training, evaluation, and prediction
-
-
-# %%
 # ------------------------------------------------------------
 # training and evaluation for one epoch
 # ------------------------------------------------------------
@@ -405,6 +349,7 @@ def train_epoch(model, loader, optimizer, loss_function, mean, std):
 
     for spectrograms, labels in loader:
         spectrograms = (spectrograms.to(DEVICE) - mean) / std
+        # a new random augmentation every time a clip is seen
         spectrograms = augment_spectrograms(spectrograms)
         labels = labels.to(DEVICE)
 
@@ -437,6 +382,7 @@ def evaluate(model, loader, loss_function, mean, std):
             total_loss += loss_function(logits, labels).item() * labels.size(0)
             correct += ((logits >= 0) == labels.bool()).sum().item()
             total += labels.size(0)
+            # sigmoid turns the logit into the probability of a mask
             probabilities.extend(torch.sigmoid(logits).cpu().numpy())
 
     return total_loss / total, correct / total, np.asarray(probabilities)
@@ -459,12 +405,15 @@ def predict(model, spectrograms, mean, std):
     return np.asarray(predictions)
 
 
+# Binary cross-entropy on the logit. pos_weight = (unmasked clips) / (masked clips) gives
+# both classes the same total weight, so a small class imbalance doesn't bias the model.
 def make_loss_function(labels):
     class_counts = torch.bincount(labels.long(), minlength=2).float()
     positive_weight = (class_counts[0] / class_counts[1]).to(DEVICE)
     return nn.BCEWithLogitsLoss(pos_weight=positive_weight)
 
 
+# the weights are saved together with the normalization statistics they were trained with
 def save_checkpoint(path, model, mean, std, **extra):
     torch.save(
         {"model_state": model.state_dict(), "mean": mean.cpu(), "std": std.cpu(), **extra},
@@ -472,16 +421,9 @@ def save_checkpoint(path, model, mean, std, **extra):
     )
 
 
-# %% [markdown]
-# ## Load audio and plot the augmentation
-
-
-# %%
-# ------------------------------------------------------------
+# ---------------------------------------------------------
 # load every split once and show what the augmentation does
 # ------------------------------------------------------------
-torch.manual_seed(SEED)
-np.random.seed(SEED)
 OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 
 train_names, train_labels = read_manifest(TRAIN_LABELS, has_labels=True)
@@ -497,8 +439,8 @@ test_features = torch.from_numpy(load_spectrograms(TEST_DIR, test_names, filters
 train_labels = torch.tensor(train_labels, dtype=torch.float32)
 validation_labels = torch.tensor(validation_labels, dtype=torch.float32)
 
-# Per-mel-bin normalization statistics from the training split only. Phase 2
-# keeps these, so the model sees inputs on the same scale throughout.
+# per-mel-bin normalization statistics from the training split only. Phase 2 keeps them, so
+# the model sees inputs on the same scale throughout.
 mean = train_features.mean(dim=(0, 1, 3), keepdim=True).to(DEVICE)
 std = train_features.std(dim=(0, 1, 3), unbiased=False, keepdim=True).clamp_min(1e-5).to(DEVICE)
 
@@ -507,17 +449,9 @@ print(f"train {tuple(train_features.shape)}, validation {tuple(validation_featur
 plot_augmentation_examples(train_features, train_labels, mean, std, AUGMENTATION_PLOT)
 
 
-# %% [markdown]
-# ## Phase 1: train for 300 epochs, monitor validation
-#
-# The learning rate follows a cosine schedule from 1e-3 down to 1e-5 over the 300 epochs. Validation is only monitored: it does not trigger early stopping, and the final weights are not selected from it. The best-validation checkpoint is still saved as `phase1_best_validation.pt` for reference. The run continues from the last epoch.
-
-
-# %%
-# ------------------------------------------------------------
+# ----------------------------------------------------------
 # phase 1: 300 epochs on train, validation every epoch
 # ------------------------------------------------------------
-torch.manual_seed(SEED)
 loss_function = make_loss_function(train_labels)
 train_loader = DataLoader(
     TensorDataset(train_features, train_labels), batch_size=BATCH_SIZE, shuffle=True
@@ -552,6 +486,8 @@ for epoch in range(1, EPOCHS + 1):
     phase1_history["train_accuracy"].append(train_accuracy)
     phase1_history["validation_accuracy"].append(valid_accuracy)
 
+    # keep a copy of the model with the best validation accuracy so far (for comparison only;
+    # phase 2 continues from the last epoch, not from this one)
     improved = valid_accuracy > best_validation_accuracy
     if improved:
         best_validation_accuracy = valid_accuracy
@@ -582,22 +518,9 @@ plot_history(
     mark_best=True,
 )
 
-
-# %% [markdown]
-# ## Phase 2: 100 more epochs on train and validation (9000 clips)
-#
-# Training continues from the last phase-1 weights. A new AdamW optimizer runs a fresh cosine schedule from 3e-4 down to 1e-5. Restarting at the full 1e-3 would undo much of phase 1, and continuing at 1e-5 would leave the 1000 new clips almost unused.
-#
-# No clips are held out in this phase, so two curves are plotted, both on the full 9000 clips:
-# * **train (augmented)**: the running loss and accuracy during each epoch, measured with augmentation and dropout on.
-# * **clean eval**: the loss and accuracy measured after each epoch in eval mode, with no augmentation. This is a fit metric, not a generalization estimate.
-
-
-# %%
 # ------------------------------------------------------------
 # phase 2: continue for 100 epochs on train + validation
 # ------------------------------------------------------------
-torch.manual_seed(SEED + 1)
 all_features = torch.cat((train_features, validation_features))
 all_labels = torch.cat((train_labels, validation_labels))
 loss_function = make_loss_function(all_labels)
@@ -608,6 +531,7 @@ full_eval_loader = DataLoader(
     TensorDataset(all_features, all_labels), batch_size=BATCH_SIZE, shuffle=False
 )
 
+# a new optimizer and a shorter cosine schedule, at a lower learning rate, for the extra epochs
 optimizer = torch.optim.AdamW(
     model.parameters(), lr=FINETUNE_LEARNING_RATE, weight_decay=WEIGHT_DECAY
 )
@@ -654,16 +578,11 @@ plot_history(
     PHASE2_PLOT,
 )
 
-
-# %% [markdown]
-# ## Predict the test set and save the submission
-
-
-# %%
 # ------------------------------------------------------------
-# write submission.csv with the final phase-2 model
+# write submission
 # ------------------------------------------------------------
 test_probabilities = predict(model, test_features, mean, std)
+# label 1 (mask) when the probability is at least 0.5
 test_predictions = (test_probabilities >= 0.5).astype(int)
 
 with SUBMISSION_FILE.open("w", newline="", encoding="utf-8") as file:

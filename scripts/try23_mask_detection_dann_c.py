@@ -1,83 +1,10 @@
-# Script version of mask_detection_dann_c.ipynb (try 23).
-# Fine-tunes member C (try 7b's SincNet) with domain-adversarial training (DANN), as try 22 did
-# for D. Saves the result as new files (sincnet_long_dann_*; try 7b's C is not touched) and
-# writes submission21.csv: A + B + DANN-C + DANN-D, with AdaBN.
-#
-# Every "# %%" line starts one notebook cell, in the notebook's order; "# %% [markdown]"
-# cells hold the notebook's markdown text as comments. The only addition is the block
-# right below.
-#
-# Run it from the repository root, or from any folder inside it:
-#     python scripts/try23_mask_detection_dann_c.py
-
-# --- script-only addition (not in the notebook) -------------------------------------
-# Outside Jupyter, draw figures off-screen: plt.show() then doesn't open a window and
-# block the run. The notebook's own savefig calls still save every figure to disk.
-import sys
-import warnings
+# try 23: DANN fine-tuning of member C (try 7b's SincNet), exactly as try 22 did for D, but without
+# pseudo-labels
+# run: python scripts/try23_mask_detection_dann_c.py
 
 import matplotlib
 
-if "ipykernel" not in sys.modules:
-    matplotlib.use("Agg")
-    warnings.filterwarnings("ignore", message=".*non-interactive.*cannot be shown")
-# -------------------------------------------------------------------------------------
-
-
-# %% [markdown]
-# # Surgical mask detection: try 23, domain-adversarial fine-tuning (DANN) of member C
-#
-# | submission | method | public test |
-# |---|---|---|
-# | 16 | members A + B + C + D, 1/4 each, AdaBN on the test audio | 0.836 |
-# | 17 | as 16, D retrained with 828 pseudo-labelled test clips | 0.843 |
-# | 18 | as 17, C also retrained with pseudo-labels | 0.834 |
-# | 19 | as 17, decision threshold 0.53 instead of 0.5 | 0.840 |
-# | 20 | as 17, D fine-tuned with DANN (try 22) | **0.844** |
-#
-# ## Why we are doing this
-#
-# The test set is different audio from the labelled clips (other speakers, microphones, rooms): a classifier separates the two with AUC 0.96. The models learned mask cues on the labelled recordings, and on the test recordings they can't tell *"damped by a mask"* from *"recorded that way"*. That is the main reason for the gap between 93.4% out of fold and 84.4% on the test set.
-#
-# **Domain-adversarial training** (DANN, Ganin & Lempitsky 2015) attacks that directly. A small *domain head* learns to tell labelled clips from test clips by looking at the network's embedding, and a *gradient reversal layer* turns its learning signal around for the rest of the network, which is pushed to make the two sets indistinguishable, while the mask loss keeps the embedding useful for mask detection. Try 22 explains the method in detail.
-#
-# ## What try 22 showed (DANN on D)
-#
-# | member D | try 17 (pseudo-labels) | try 22 (+ DANN) |
-# |---|---|---|
-# | domain gap (probe AUC, 0.5 = none) | 0.838 | **0.716** |
-# | out-of-fold accuracy | 0.9096 | **0.9110** |
-# | test predicted masked | 57.0% | 56.3% |
-#
-# DANN did what it should: it removed a large part of the train/test difference from D's features, **at no cost** on the labelled clips. But D is only a quarter of the ensemble: its 85 changed test predictions became 31 changed ensemble labels, and the public score moved by one clip (0.843 → 0.844). A, B and C still carry the full train/test difference and outvote D on most clips it corrected.
-#
-# ## The plan: the same for C
-#
-# C (try 7b) is the closest relative of D: a SincNet on the raw waveform, with the same sinc layer, residual blocks, augmentation, mixup, SWA and TTA, but plain mean + standard deviation pooling instead of D's squeeze-excitation and attentive pooling. So the DANN fine-tuning of try 22 carries over unchanged, with C's own embedding (the 512 pooled numbers before its head). With C and D both adapted, **half of the ensemble** relies on features with a smaller train/test gap, so their corrections should start to win votes.
-#
-# **Advantages**, as for D: it targets the measured cause of the gap, it uses all 3000 test clips without needing labels for them (as AdaBN and pseudo-labelling do, so within the rules), it changes what the network relies on rather than only rescaling its features, its effect is measurable (the domain-gap probe), and an adapted C differs from A and B in a new way, which helps the ensemble.
-#
-# **Risks:** the network can also drop a real mask cue that happens to differ between the sets (watch the out-of-fold accuracy), and matching the overall feature distributions can mislead a few clips if the test set has a different share of masks. Neither showed up for D.
-#
-# **No pseudo-labels for C.** The original C never trained on pseudo-labelled clips, and the pseudo-labelled C (submission 18) did worse on the leaderboard (within noise, but not better). So C is fine-tuned on its own training clips only; DANN gets its test-side information from the domain loss. (`USE_PSEUDO_LABELS = True` adds try 17's 828 clips to the mask loss, as for D.)
-#
-# ## What is done, per fold (exactly as try 22)
-#
-# 1. load the fold's SWA model of try 7b;
-# 2. `FINETUNE_EPOCHS` epochs at the low constant learning rate of try 7b's SWA phase; every step: 64 labelled clips (augmentation + mixup, mask loss) **and** `DOMAIN_BATCH` labelled clips of the fold's training part + `DOMAIN_BATCH` test clips (augmentation, domain loss through the gradient reversal), in one batch;
-# 3. λ rises from 0 to `LAMBDA_MAX` = 0.5, as for D, so the results are directly comparable;
-# 4. SWA over the second half of the epochs, BatchNorm statistics recomputed on the clean training clips;
-# 5. held-out fold (TTA) and test set (TTA + AdaBN) predictions; domain gap before and after.
-#
-# "Labelled clips" are the `train/` and `validation/` folders together (9000 clips, the same 5 folds as every try since 4): they come from the same recordings (AUC 0.54 between them). A fold's 1800 held-out clips are never trained on; they give the out-of-fold accuracy and the domain-gap probe.
-#
-# **Files:** the fine-tuned models are saved as `sincnet_long_dann_fold_model_*.pt` and `sincnet_long_dann_probabilities.npz`; try 7b's C is only read. **Submission:** `submission21.csv` = A + B + DANN-C + DANN-D, 1/4 each, with AdaBN, so it differs from submission 20 only in C.
-#
-# Runtime: about 3 hours on the GTX 1650 (try 22 took 33 minutes per fold once warm; C is a little smaller than D).
-
-
-# %%
-"""Try 23: DANN fine-tuning of member C (try 7b SincNet); A + B + DANN-C + DANN-D."""
+matplotlib.use("Agg")     # figures are saved to files, never shown in a window
 
 import csv
 import time
@@ -92,14 +19,11 @@ from torch.optim.swa_utils import AveragedModel, update_bn
 from torch.utils.data import DataLoader, TensorDataset
 
 
-# %% [markdown]
-# ## Settings and paths
 
-
-# %%
 # ------------------------------------------------------------
 # paths and settings
 # ------------------------------------------------------------
+# the repository root is the first folder (here or above) that holds train.txt
 ROOT_DIR = Path.cwd().resolve()
 if not (ROOT_DIR / "train.txt").exists():
     for parent in (ROOT_DIR, *ROOT_DIR.parents):
@@ -118,8 +42,8 @@ PSEUDO_LABELS = OUTPUT_DIR / "sincnet_attention_pseudo_probabilities.npz"   # us
 DANN_FOLD_MODEL = "sincnet_long_dann_fold_model_{}.pt"
 DANN_PROBABILITIES = OUTPUT_DIR / "sincnet_long_dann_probabilities.npz"
 DANN_PLOT = OUTPUT_DIR / "sincnet_long_dann_training.png"
-SUBMISSION_FILE = ROOT_DIR / "submission21.csv"         # A + B + DANN-C + DANN-D, with AdaBN
-REFERENCE_SUBMISSION = ROOT_DIR / "submission20.csv"    # A + B + C + DANN-D, with AdaBN, 0.844
+SUBMISSION_FILE = ROOT_DIR / "submissions" / "submission21.csv"         # A + B + DANN-C + DANN-D, with AdaBN
+REFERENCE_SUBMISSION = ROOT_DIR / "submissions" / "submission20.csv"    # A + B + C + DANN-D, with AdaBN, 0.844
 
 # the other members, unchanged: (file, out-of-fold key, AdaBN test key)
 OTHER_MEMBERS = {
@@ -141,25 +65,24 @@ LAMBDA_GAMMA = 10.0          # ramp shape: lambda = LAMBDA_MAX * (2 / (1 + exp(-
 DOMAIN_BATCH = 16            # labelled clips and test clips per step, each (the batch is 64 + 2 * 16).
                              # 32 each (128 clips per step) crosses the 4 GB GPU's memory limit: 8x slower
 PROBE_STEPS = 400            # logistic-regression probe of the domain gap
-SEED = 42
 
 BLUE, ORANGE, GRAY, GREEN = "#257de0", "#f47230", "#9a9a9a", "#2a9d5c"
 
 
-# %% [markdown]
-# ## Member C's own code
-#
-# To fine-tune exactly the model try 7b trained, with the same augmentation, mixup, test-time augmentation and AdaBN, the definition cells of the try 7b script (everything before its "Load audio" cell) are run here in their own namespace, and the pieces needed are taken from it.
 
 
-# %%
+
 # ------------------------------------------------------------
 # load try 7b's definitions
 # ------------------------------------------------------------
+# to use exactly the same models, features and test-time augmentation as when a member was trained,
+# the definitions of its training script
 def load_definitions(script_name):
-    """Run a training script's definition cells (up to its 'Load audio' cell) in a namespace."""
+    # run a training script's definition parts (everything above its end-of-definitions marker) in a
+    # namespace
     source = (SCRIPTS_DIR / script_name).read_text(encoding="utf-8")
-    source = source[: source.index("# %% [markdown]\n# ## Load audio")]
+    # everything above the marker line
+    source = source[: source.index("# ===== end of definitions: everything below loads the data and trains =====")]
     namespace = {"__name__": f"definitions of {script_name}"}
     exec(compile(source, script_name, "exec"), namespace)
     return namespace
@@ -174,24 +97,22 @@ print(f"device {DEVICE}, batch {BATCH_SIZE} labelled + {2 * DOMAIN_BATCH} domain
       f"TTA views {c['TTA_VIEWS']}")
 
 
-# %% [markdown]
-# ## Load the audio
-#
-# Labelled clips in the order train.txt, then validation.txt (as every saved out-of-fold array), loudness-normalised waveforms as in try 7b, and the 3000 test clips. Pseudo-labels only if `USE_PSEUDO_LABELS`.
+# ===== end of definitions: everything below loads the data and trains =====
+
+# labelled clips (train.txt, then validation.txt) and the 3000 test clips, as loudness-normalized
+# waveforms; pseudo-labels only if USE_PSEUDO_LABELS
 
 
-# %%
 # ------------------------------------------------------------
 # waveforms, folds, (pseudo-labels), C's saved predictions
 # ------------------------------------------------------------
-torch.manual_seed(SEED)
-np.random.seed(SEED)
 start = time.time()
 train_names, train_labels = c["read_manifest"](c["TRAIN_LABELS"], has_labels=True)
 validation_names, validation_labels = c["read_manifest"](c["VALIDATION_LABELS"], has_labels=True)
 test_names, _ = c["read_manifest"](c["TEST_NAMES"], has_labels=False)
 
 
+# every clip as a loudness-normalized waveform; SincNet needs no spectrogram
 def load_waveforms(directory, names):
     audio = np.stack([c["load_audio"](directory / name) for name in names])
     return c["normalize_loudness"](torch.from_numpy(audio))
@@ -221,20 +142,13 @@ print(f"labelled {tuple(all_audio.shape)}, test {tuple(test_audio.shape)}, "
       f"pseudo-labelled {len(pseudo_indices)} | {time.time() - start:.0f} s")
 
 
-# %% [markdown]
-# ## Gradient reversal, domain head, embedding
-#
-# * `GradientReversal`: identity forward, gradient × (−λ) backward.
-# * `DomainHead`: a small network from the 512-number embedding to one logit, P(test clip).
-# * `embed`: C's forward pass up to its pooling (mean and standard deviation over time of the 256 channels). `model.head(embed(model, x))` is exactly `model(x)` (checked below).
-#
-# **The domain-gap probe.** A fresh logistic regression on the frozen embeddings: half the fold's held-out clips and half the test clips to fit, the other halves to score (AUC). 1.0 = the sets are perfectly separable, 0.5 = indistinguishable. Measured before and after fine-tuning.
 
 
-# %%
+
 # ------------------------------------------------------------
 # DANN building blocks and the domain-gap probe
 # ------------------------------------------------------------
+# domain-adversarial training (DANN, Ganin & Lempitsky 2015)
 class GradientReversal(torch.autograd.Function):
     @staticmethod
     def forward(context, inputs, strength):
@@ -243,9 +157,11 @@ class GradientReversal(torch.autograd.Function):
 
     @staticmethod
     def backward(context, gradient):
+        # reversed and scaled; no gradient for the strength itself
         return -context.strength * gradient, None
 
 
+# a small network from the embedding to one logit: P(test clip)
 class DomainHead(nn.Module):
     def __init__(self, inputs=512, hidden=256):
         super().__init__()
@@ -257,7 +173,7 @@ class DomainHead(nn.Module):
 
 
 def embed(model, audio):
-    """C's forward pass up to its mean + std pooling: (batch, 512)."""
+    # C's forward pass up to its mean + std pooling: (batch, 512)
     if audio.dim() == 2:
         audio = audio.unsqueeze(1)
     features = model.blocks(model.after_sinc(model.sinc(audio)))
@@ -273,22 +189,27 @@ def embeddings(model, audio):
     return torch.cat(values)
 
 
+# lambda(p) = LAMBDA_MAX (2 / (1 + exp(-10 p)) - 1), p = training progress in [0, 1]: it starts
+# at 0 so the new domain head first learns to separate the sets, then rises
 def lambda_at(progress):
-    """DANN schedule: 0 at the start, LAMBDA_MAX at the end, steepest early."""
+    # DANN schedule: 0 at the start, LAMBDA_MAX at the end, steepest early
     return LAMBDA_MAX * (2.0 / (1.0 + np.exp(-LAMBDA_GAMMA * progress)) - 1.0)
 
 
 def auc(scores, positive):
-    """Area under the ROC curve (Mann-Whitney), positive = boolean array."""
+    # area under the ROC curve (Mann-Whitney), positive = boolean array
     ranks = np.argsort(np.argsort(scores)) + 1
     n_positive, n_negative = positive.sum(), (~positive).sum()
+    # Mann-Whitney U / (n+ n-)
     return float((ranks[positive].sum() - n_positive * (n_positive + 1) / 2) / (n_positive * n_negative))
 
 
-def domain_gap(model, source_audio, target_audio, seed=SEED):
-    """AUC of a fresh logistic regression telling source from target embeddings (held-out halves)."""
+# the domain gap: a fresh logistic regression on the frozen embeddings, fitted on half of the
+# held-out training clips and half of the test clips, scored (AUC) on the other halves
+def domain_gap(model, source_audio, target_audio):
+    # AUC of a fresh logistic regression telling source from target embeddings (held-out halves)
     source, target = embeddings(model, source_audio), embeddings(model, target_audio)
-    generator = torch.Generator().manual_seed(seed)
+    generator = torch.Generator()
     source, target = source[torch.randperm(len(source), generator=generator)], \
         target[torch.randperm(len(target), generator=generator)]
     half_s, half_t = len(source) // 2, len(target) // 2
@@ -300,6 +221,7 @@ def domain_gap(model, source_audio, target_audio, seed=SEED):
     fit_x, score_x = (fit_x - mean) / std, (score_x - mean) / std
     probe = nn.Linear(fit_x.shape[1], 1)
     optimizer = torch.optim.Adam(probe.parameters(), lr=1e-2, weight_decay=1e-3)
+    # both sets count equally
     loss_function = nn.BCEWithLogitsLoss(pos_weight=torch.tensor(half_s / half_t))
     for _ in range(PROBE_STEPS):
         optimizer.zero_grad()
@@ -314,7 +236,7 @@ def accuracy(probabilities, truth):
 
 
 def log_loss(probabilities, truth):
-    probabilities = np.clip(probabilities, 1e-6, 1 - 1e-6)
+    probabilities = np.clip(probabilities, 1e-6, 1 - 1e-6)  # avoid log(0)
     return float(-np.mean(truth * np.log(probabilities) + (1 - truth) * np.log(1 - probabilities)))
 
 
@@ -331,27 +253,24 @@ def load_c(fold_number, fold_indices):
 check_model = load_c(1, folds[0]).eval()
 with torch.no_grad():
     check_audio = all_audio[:8].to(DEVICE)
+    # check: head(embed(x)) must be exactly model(x)
     assert torch.allclose(check_model.head(embed(check_model, check_audio)).squeeze(1),
                           check_model(check_audio), atol=1e-5)
 del check_model
 print("embed + head == forward: ok")
 
 
-# %% [markdown]
-# ## Fine-tuning one fold
-#
-# Each step: augmentation + mixup on the labelled batch (mask loss with try 7b's class weight), augmentation on `DOMAIN_BATCH` labelled clips of this fold's training part + `DOMAIN_BATCH` test clips (domain loss). One forward pass for all of them, one backward pass for the sum of both losses; the gradient reversal turns the domain loss's push on the network around. The held-out fold is never used for training.
-#
-# Logged per epoch: λ, the two losses, how often the domain head is right (≈ 50% means it can no longer tell the sets apart; it always stays a little above, since it keeps adapting), and the held-out fold's accuracy (current weights, no TTA; the final numbers below use the SWA weights with TTA).
+# each step: augmentation + mixup on a labelled + pseudo-labelled batch (mask loss), and
+# augmentation on DOMAIN_BATCH training clips of this fold + DOMAIN_BATCH test clips (domain loss)
 
 
-# %%
 # ------------------------------------------------------------
 # DANN fine-tuning of one fold model
 # ------------------------------------------------------------
 def make_finetune_optimizers(model, domain_head):
     decay, no_decay = [], []
     for name, parameter in model.named_parameters():   # as try 7b: no decay on biases, norms, sinc cutoffs
+        # no weight decay on biases, norms and the sinc cutoffs (it would pull every cutoff to 0 Hz)
         (no_decay if parameter.ndim <= 1 or name.startswith("sinc.") else decay).append(parameter)
     model_optimizer = torch.optim.AdamW([{"params": decay, "weight_decay": WEIGHT_DECAY},
                                          {"params": no_decay, "weight_decay": 0.0}], lr=FINETUNE_LR)
@@ -360,8 +279,7 @@ def make_finetune_optimizers(model, domain_head):
 
 
 def finetune_fold(fold_number, fold_indices):
-    torch.manual_seed(SEED + fold_number)
-    generator = torch.Generator().manual_seed(SEED + fold_number)
+    generator = torch.Generator()
     training_indices = np.setdiff1d(np.arange(len(labels)), fold_indices)
     source_audio = all_audio[training_indices]                       # domain 0: labelled recordings
     training_audio = torch.cat((source_audio, pseudo_audio))
@@ -374,7 +292,9 @@ def finetune_fold(fold_number, fold_indices):
 
     model = load_c(fold_number, fold_indices)
     domain_head = DomainHead().to(DEVICE)
-    swa_model = AveragedModel(model)
+    # SWA (stochastic weight averaging): at a constant learning rate the weights keep moving around
+    # a good region
+    swa_model = AveragedModel(model)  # keeps the running average of the weights
     model_optimizer, head_optimizer = make_finetune_optimizers(model, domain_head)
     domain_targets = torch.cat((torch.zeros(DOMAIN_BATCH), torch.ones(DOMAIN_BATCH))).to(DEVICE)
     total_steps, step = FINETUNE_EPOCHS * len(training_loader), 0
@@ -394,13 +314,16 @@ def finetune_fold(fold_number, fold_indices):
 
             embedding = embed(model, torch.cat((audio, domain_audio)))
             mask_logits = model.head(embedding[: len(targets)]).squeeze(1)
+            # only the domain clips go through the reversal
             domain_logits = domain_head(GradientReversal.apply(embedding[len(targets):], strength))
             mask_loss = loss_function(mask_logits, targets)
             domain_loss = F.binary_cross_entropy_with_logits(domain_logits, domain_targets)
 
             model_optimizer.zero_grad(set_to_none=True)
             head_optimizer.zero_grad(set_to_none=True)
+            # one backward pass; the reversal flips the domain loss's push on the network
             (mask_loss + domain_loss).backward()
+            # limits the size of the gradient, against unstable steps
             nn.utils.clip_grad_norm_(model.parameters(), GRAD_CLIP)
             model_optimizer.step()
             head_optimizer.step()
@@ -411,7 +334,7 @@ def finetune_fold(fold_number, fold_indices):
             sums["domain_correct"] += ((domain_logits >= 0) == domain_targets.bool()).sum().item()
             sums["domain_total"] += len(domain_targets)
         if epoch > FINETUNE_SWA_START:
-            swa_model.update_parameters(model)
+            swa_model.update_parameters(model)  # add this epoch's weights to the average
 
         _, held_out_accuracy = evaluate(model, fold_loader, loss_function)
         history["lambda"].append(strength)
@@ -432,13 +355,10 @@ def finetune_fold(fold_number, fold_indices):
     return averaged, domain_head, history
 
 
-# %% [markdown]
-# ## 5 folds: domain gap before, fine-tuning, domain gap after, predictions
-#
-# Per fold: the domain gap of try 7b's C, the fine-tuning, the domain gap of the fine-tuned SWA model, then predictions for the held-out fold (TTA) and the test set (TTA, and TTA + AdaBN; the latter goes into the ensemble). Each fold model is saved as a new file.
+# Per fold: the domain gap before, the fine-tuning, the gap after, then predictions for the
+# held-out fold (TTA) and the test set (TTA, and TTA + AdaBN for the ensemble)
 
 
-# %%
 # ------------------------------------------------------------
 # fine-tune all 5 folds
 # ------------------------------------------------------------
@@ -482,15 +402,10 @@ for fold_number, fold_indices in enumerate(folds, start=1):
 test_dann = {variant: np.mean(values, axis=0) for variant, values in test_predictions.items()}
 
 
-# %% [markdown]
-# ## Results: labelled clips, domain gap, test set
-#
-# * **Out of fold** (9000 labelled clips, TTA): try 7b's C against DANN-C. Expect little change, as for D; a large drop would mean λ was too strong.
-# * **Domain gap**: the probe's AUC per fold, before and after (D: 0.838 → 0.716).
-# * **Test set**: share predicted masked (labelled data: 51.2%), test labels where try 7b's C and DANN-C disagree.
+# Out-of-fold accuracy before and after (a large drop would mean lambda is too strong), the
+# domain gap per fold before and after, and the test labels that change
 
 
-# %%
 # ------------------------------------------------------------
 # DANN-C against try 7b's C
 # ------------------------------------------------------------
@@ -509,11 +424,7 @@ print(f"\ntry 7b's C and DANN-C disagree on {disagree.sum()} test clips "
       f"({np.sum(disagree & (dann_c_test >= 0.5))} DANN-C says mask, {np.sum(disagree & (dann_c_test < 0.5))} no mask)")
 
 
-# %% [markdown]
-# ## Training curves and domain gap
 
-
-# %%
 # ------------------------------------------------------------
 # figure: domain head accuracy, held-out accuracy, domain gap
 # ------------------------------------------------------------
@@ -551,16 +462,11 @@ for axis in axes:
     for side in ("top", "right"):
         axis.spines[side].set_visible(False)
 figure.savefig(DANN_PLOT, dpi=150)
-plt.show()
+plt.close("all")
+# A, B and DANN-D as in submission 20, C replaced by DANN-C, 1/4 each, with AdaBN; the saved
+# members must first reproduce submission20.csv exactly
 
 
-# %% [markdown]
-# ## The ensemble and the submission
-#
-# A, B and DANN-D as in submission 20, C replaced by DANN-C, 1/4 each, all with AdaBN. First a check that the saved members reproduce `submission20.csv` exactly; then out-of-fold and test numbers for both ensembles, and the labels that change, by direction. `submission21.csv` is written, and DANN-C's predictions are saved as `sincnet_long_dann_probabilities.npz` (same keys as DANN-D's).
-
-
-# %%
 # ------------------------------------------------------------
 # A + B + DANN-C + DANN-D, submission21.csv
 # ------------------------------------------------------------

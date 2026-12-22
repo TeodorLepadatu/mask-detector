@@ -1,54 +1,10 @@
-# Script version of mask_detection_tent.ipynb (try 16).
-# No training: adapts the saved fold models of members A-D to the test audio with Tent
-# (test-time entropy minimisation) and writes submission18.csv, the full ensemble.
-#
-# Every "# %%" line starts one notebook cell, in the notebook's order; "# %% [markdown]"
-# cells hold the notebook's markdown text as comments. The only addition is the block
-# right below.
-#
-# Run it from the repository root, or from any folder inside it:
-#     python scripts/try16_mask_detection_tent.py
-
-# --- script-only addition (not in the notebook) -------------------------------------
-# Outside Jupyter, draw figures off-screen: plt.show() then doesn't open a window and
-# block the run. The notebook's own savefig calls still save every figure to disk.
-import sys
-import warnings
+# try 16 (not submitted): Tent, test-time entropy minimization of the BatchNorm scale and shift
+# run: python scripts/try16_mask_detection_tent.py
 
 import matplotlib
 
-if "ipykernel" not in sys.modules:
-    matplotlib.use("Agg")
-    warnings.filterwarnings("ignore", message=".*non-interactive.*cannot be shown")
-# -------------------------------------------------------------------------------------
+matplotlib.use("Agg")     # figures are saved to files, never shown in a window
 
-
-# %% [markdown]
-# # Surgical mask detection: try 16, Tent (test-time entropy minimisation)
-#
-# **Background.** Submission 16 (0.836) adapts every model to the test recordings with **AdaBN**: each BatchNorm layer's stored mean and variance, measured on the training audio, are replaced by the mean and variance of the test audio. That corrects the *level* of every feature channel for the new speakers and microphones.
-#
-# **Tent** (Wang et al., ICLR 2021) goes one step further. A BatchNorm layer also has a learned scale γ and shift β per channel. Tent adjusts only these, using the unlabelled test audio, so that the model's predictions on the test clips become **more confident** (lower entropy). The idea: on data like its training data a good model is confident, so making it confident on the new data again pulls its features back towards a familiar range. Nothing else changes; no label is used.
-#
-# **The variant used here**, for each of the 20 fold models (4 members × 5 folds):
-# 1. AdaBN: re-estimate the BatchNorm statistics on the 3000 test clips (exactly as submission 16);
-# 2. freeze every weight except the BatchNorm γ and β (about 0.1% of the parameters);
-# 3. one pass over the test clips in shuffled batches of `TENT_BATCH`, minimising the mean binary entropy of the predictions with Adam (learning rate `TENT_LR`). The BatchNorm layers keep using the test statistics from step 1, which is more stable with small batches than the original Tent's per-batch statistics;
-# 4. re-estimate the BatchNorm statistics once more (the changed γ, β shift the inputs of later layers), then predict the test set with the usual 7 TTA views.
-#
-# The ensemble (A + B + C + D, 1/4 each) is written as `submission18.csv`.
-#
-# **How it is judged.** Tent can't be scored on labelled data that has the test set's shift, because there is none. Two things are measured instead:
-# * a **sanity check on labelled data**: every fold model is adapted with Tent to its own held-out fold (1800 clips) and scored there. There is no speaker shift there, so Tent shouldn't help much; but if it *hurts* (entropy minimisation can push uncertain clips to the wrong side), that is a warning;
-# * **what it changes on the test set**: how many labels differ from submission 16, the share predicted masked (58.5% with AdaBN, 51.2% in the labelled data), and how much more confident the predictions become.
-#
-# Runtime: about half an hour on the GTX 1650 (no training, 20 models × a few forward passes).
-
-
-# %%
-"""Try 16: Tent on the fold models of members A-D, and the resulting ensemble."""
-
-import copy
 import csv
 import time
 from pathlib import Path
@@ -60,14 +16,11 @@ from torch import nn
 from torch.nn import functional as F
 
 
-# %% [markdown]
-# ## Settings and paths
 
-
-# %%
 # ------------------------------------------------------------
 # paths and settings
 # ------------------------------------------------------------
+# the repository root is the first folder (here or above) that holds train.txt
 ROOT_DIR = Path.cwd().resolve()
 if not (ROOT_DIR / "train.txt").exists():
     for parent in (ROOT_DIR, *ROOT_DIR.parents):
@@ -76,8 +29,8 @@ if not (ROOT_DIR / "train.txt").exists():
             break
 OUTPUT_DIR = ROOT_DIR / "mask_model_output"
 SCRIPTS_DIR = ROOT_DIR / "scripts"
-SUBMISSION_FILE = ROOT_DIR / "submission18.csv"        # A + B + C + D with Tent
-REFERENCE_SUBMISSION = ROOT_DIR / "submission16.csv"   # A + B + C + D with AdaBN, 0.836
+SUBMISSION_FILE = ROOT_DIR / "submissions" / "submission18.csv"        # A + B + C + D with Tent
+REFERENCE_SUBMISSION = ROOT_DIR / "submissions" / "submission16.csv"   # A + B + C + D with AdaBN, 0.836
 TENT_PROBABILITIES = OUTPUT_DIR / "tent_probabilities.npz"
 FIGURE = OUTPUT_DIR / "tent.png"
 
@@ -104,27 +57,25 @@ FOLDS = 5
 TENT_LR = 1e-3          # Adam, BatchNorm scale and shift only (as in the Tent paper)
 TENT_EPOCHS = 1         # passes over the clips being adapted to
 TENT_BATCH = 32         # small: the backward pass needs memory, and the GPU is shared
-SEED = 42
 
 BLUE, ORANGE, GRAY = "#257de0", "#f47230", "#9a9a9a"
 DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 print(DEVICE)
 
 
-# %% [markdown]
-# ## The members' own code
-#
-# To use exactly the same models, features and test-time augmentation as when they were trained, the definition cells of the training scripts (everything before their "Load audio" cell: settings, feature extraction, model classes, augmentation, `predict_tta`, `adapt_batchnorm`) are run here, each in its own namespace. Members A and B share the code of try 9 (it defines both the CNN and the CNN + transformer); C uses try 7b's and D try 11's.
 
 
-# %%
 # ------------------------------------------------------------
 # load the definitions of tries 9, 7b and 11
 # ------------------------------------------------------------
+# to use exactly the same models, features and test-time augmentation as when a member was trained,
+# the definitions of its training script
 def load_definitions(script_name):
-    """Run a training script's definition cells (up to its 'Load audio' cell) in a namespace."""
+    # run a training script's definition parts (everything above its end-of-definitions marker) in a
+    # namespace
     source = (SCRIPTS_DIR / script_name).read_text(encoding="utf-8")
-    source = source[: source.index("# %% [markdown]\n# ## Load audio")]
+    # everything above the marker line
+    source = source[: source.index("# ===== end of definitions: everything below loads the data and trains =====")]
     namespace = {"__name__": f"definitions of {script_name}"}
     exec(compile(source, script_name, "exec"), namespace)
     return namespace
@@ -135,13 +86,12 @@ for script, namespace in definitions.items():
     print(f"{script}: TTA views {namespace['TTA_VIEWS']}")
 
 
-# %% [markdown]
-# ## Load the audio
-#
-# The spectrogram members (A, B) get 128-band log-mel spectrograms with the clip's mean log power removed (as `load_split` in tries 4–9); the SincNets get the loudness-normalised waveforms (as tries 7b and 11). Labelled clips are in the order train.txt, then validation.txt, as in every saved out-of-fold array.
+# ===== end of definitions: everything below loads the data and trains =====
+
+# A and B get 128-band log-mel spectrograms minus each clip's mean log power (as in tries 4-9); C
+# and D get loudness-normalized waveforms
 
 
-# %%
 # ------------------------------------------------------------
 # spectrograms for A and B, waveforms for C and D
 # ------------------------------------------------------------
@@ -184,20 +134,15 @@ print(f"loaded in {time.time() - start:.0f} s: spectrograms {tuple(inputs['spect
       f"waveforms {tuple(inputs['waveform']['test'].shape[1:])}")
 
 
-# %% [markdown]
-# ## Tent
-#
-# `run_member_model` wraps the three operations a member needs (forward pass, AdaBN, TTA prediction), so the same Tent code serves spectrogram and waveform models: spectrogram models are given their fold's per-band normalisation (stored in the checkpoint), waveform models the raw normalised audio.
-#
-# The binary entropy of a prediction p = sigmoid(z) is −p·log p − (1−p)·log(1−p); it is 0.69 for p = 0.5 and close to 0 for confident predictions. It is computed from the logit z directly, which is numerically stable.
+# MemberModel wraps a fold model's forward pass, AdaBN and TTA prediction, so the same Tent code
+# serves spectrogram and waveform models
 
 
-# %%
 # ------------------------------------------------------------
 # Tent: AdaBN, then entropy minimisation of the BatchNorm scale and shift
 # ------------------------------------------------------------
 class MemberModel:
-    """One fold model of one member, with its input-specific forward / AdaBN / TTA."""
+    # one fold model of one member, with its input-specific forward / AdaBN / TTA
 
     def __init__(self, member, fold):
         script, kind, file_pattern, class_name, *_ = MEMBERS[member]
@@ -228,13 +173,15 @@ class MemberModel:
 
 
 def binary_entropy(logits):
-    """-p log p - (1-p) log(1-p) for p = sigmoid(logits), per clip."""
+    # -p log p - (1-p) log(1-p) for p = sigmoid(logits), per clip
     probability = torch.sigmoid(logits)
+    # -log p = softplus(-z), -log(1 - p) = softplus(z): stable for large |z|
     return probability * F.softplus(-logits) + (1 - probability) * F.softplus(logits)
 
 
 def tent(member_model, values):
-    """AdaBN, then TENT_EPOCHS passes of entropy minimisation on BatchNorm scale/shift."""
+    # AdaBN, then TENT_EPOCHS passes of entropy minimisation on BatchNorm scale/shift
+    # 1. AdaBN: BatchNorm statistics from the clips being adapted to
     adapted = member_model.adabn(member_model.model, values)
     adapted.eval()                                   # dropout off; BatchNorm uses the AdaBN statistics
     for parameter in adapted.parameters():
@@ -245,13 +192,15 @@ def tent(member_model, values):
             module.weight.requires_grad_(True)
             module.bias.requires_grad_(True)
             trainable += [module.weight, module.bias]
+    # 2. only the BatchNorm scale and shift are trained (about 0.1% of the parameters)
     optimizer = torch.optim.Adam(trainable, lr=TENT_LR)
-    generator = torch.Generator().manual_seed(SEED)
+    generator = torch.Generator()
     entropies = []
     for _ in range(TENT_EPOCHS):
         order = torch.randperm(len(values), generator=generator)
         for first in range(0, len(values), TENT_BATCH):
             batch = values[order[first:first + TENT_BATCH]].to(DEVICE)
+            # 3. minimize the mean entropy of the predictions: no labels are used
             loss = binary_entropy(member_model.forward(adapted, batch)).mean()
             optimizer.zero_grad(set_to_none=True)
             loss.backward()
@@ -260,6 +209,7 @@ def tent(member_model, values):
     for parameter in adapted.parameters():
         parameter.requires_grad_(False)
     # the new scale/shift change the inputs of later layers: measure their statistics again
+    # 4. the new scale and shift change later layers' inputs: recompute the statistics once more
     return member_model.adabn(adapted, values), entropies
 
 
@@ -277,15 +227,10 @@ def mean_entropy(probability):
     return float(np.mean(-probability * np.log(probability) - (1 - probability) * np.log(1 - probability)))
 
 
-# %% [markdown]
-# ## Run all 20 fold models
-#
-# For every member and fold:
-# * **held-out (sanity check)**: AdaBN and Tent adapted to the fold's own 1800 held-out clips, then TTA predictions of those clips. Together with the saved out-of-fold predictions (no adaptation), this gives three out-of-fold versions of every member on the 9000 labelled clips;
-# * **test**: AdaBN and Tent adapted to the 3000 test clips, then TTA predictions. The AdaBN version must reproduce the saved predictions of submission 16 (checked below), which shows the models and inputs are loaded correctly.
+# For every member and fold: AdaBN and Tent on the fold's own 1800 held-out clips (a sanity check
+# without speaker shift), and on the 3000 test clips.
 
 
-# %%
 # ------------------------------------------------------------
 # held-out and test predictions with AdaBN and with Tent
 # ------------------------------------------------------------
@@ -299,6 +244,7 @@ for member in MEMBERS:
         member_model = MemberModel(member, fold)
         held_out = inputs[kind]["labelled"][folds[fold]]
         adapted = member_model.adabn(member_model.model, held_out)
+        # sanity check on clips without speaker shift
         results[member]["oof_adabn"][folds[fold]] = member_model.predict_tta(adapted, held_out)
         adapted, _ = tent(member_model, held_out)
         results[member]["oof_tent"][folds[fold]] = member_model.predict_tta(adapted, held_out)
@@ -316,13 +262,9 @@ for member in MEMBERS:
         results[member][key] = np.mean(results[member][key], axis=0)
 
 
-# %% [markdown]
-# ## Check: AdaBN reproduces submission 16
-#
-# The recomputed AdaBN test predictions of every member are compared with the ones saved by its training notebook. Small differences can come from GPU non-determinism; large ones would mean a model or its input is loaded wrongly.
+# The recomputed AdaBN predictions must match the saved ones (that is, submission 16)
 
 
-# %%
 # ------------------------------------------------------------
 # saved vs recomputed AdaBN predictions; saved out-of-fold predictions
 # ------------------------------------------------------------
@@ -343,13 +285,9 @@ print(f"recomputed AdaBN ensemble vs submission 16: {np.sum((ensemble_adabn >= 0
       f"labels differ")
 
 
-# %% [markdown]
-# ## Sanity check on labelled data (no speaker shift)
-#
-# Out-of-fold accuracy and log loss on the 9000 labelled clips, per member and for the ensemble: without adaptation (the saved predictions), with AdaBN on the held-out fold, and with Tent on the held-out fold.
+# Out-of-fold accuracy and log loss: no adaptation, AdaBN, and Tent on the held-out fold
 
 
-# %%
 # ------------------------------------------------------------
 # out-of-fold scores: none / AdaBN / Tent
 # ------------------------------------------------------------
@@ -367,13 +305,9 @@ for member in list(MEMBERS) + ["ensemble A + B + C + D"]:
 print("(accuracy / log loss)")
 
 
-# %% [markdown]
-# ## Effect on the test set
-#
-# Per member and for the ensemble: the share of test clips predicted masked, the mean entropy of the predictions (lower = more confident), and the number of labels that change from AdaBN to Tent.
+# On the test set: share predicted masked, mean entropy, and labels changed from AdaBN to Tent
 
 
-# %%
 # ------------------------------------------------------------
 # test: AdaBN (submission 16) vs Tent
 # ------------------------------------------------------------
@@ -393,11 +327,7 @@ print(f"\nensemble labels changed: {flipped.sum()} ({np.sum(flipped & (ensemble_
       f"their AdaBN probabilities: {np.round(np.percentile(ensemble_adabn[flipped], (0, 50, 100)), 3).tolist() if flipped.any() else '-'}")
 
 
-# %% [markdown]
-# ## Figure and submission
 
-
-# %%
 # ------------------------------------------------------------
 # probability histograms and submission18.csv
 # ------------------------------------------------------------
@@ -421,8 +351,7 @@ for axis in axes:
     for side in ("top", "right"):
         axis.spines[side].set_visible(False)
 figure.savefig(FIGURE, dpi=150)
-plt.show()
-
+plt.close("all")
 predicted = (ensemble_tent >= 0.5).astype(int)
 with SUBMISSION_FILE.open("w", newline="", encoding="utf-8") as file:
     writer = csv.writer(file)
@@ -438,13 +367,5 @@ print(f"saved {SUBMISSION_FILE.name}: A + B + C + D with Tent, mask fraction {pr
       f"{np.sum(predicted != reference)} labels differ from submission 16")
 
 
-# %% [markdown]
-# ## Conclusion: Tent collapses towards "mask" — not used
-#
-# * The AdaBN predictions were reproduced exactly (0 labels differ from submission 16), so the models and inputs are loaded correctly; the result is Tent's.
-# * **On the labelled clips** (no speaker shift), Tent *lowers* every member's out-of-fold accuracy, and the ensemble's from 0.932 (AdaBN) to 0.914. The CNN's batch entropy goes to 0 and its accuracy falls from 0.863 to 0.786: it predicts nearly every clip the same way.
-# * **On the test set**, the share predicted masked rises from 58.5% to 76.6% (labelled data: 51.2%), and all 542 changed labels go from *no mask* to *mask*.
-#
-# With a single binary output, "make every prediction confident" can be satisfied by pushing all clips to one side, and the models already lean towards *mask* on the test audio, so Tent amplifies exactly the bias AdaBN was reducing. This is a known failure of plain entropy minimisation with few classes. `submission18.csv` is written by the code above but should **not** be submitted.
-#
-# A version that prevents the collapse would add a term that keeps the *average* prediction over the test set near 50/50 (as in SHOT's information-maximisation loss), or use a much smaller learning rate; given how strongly it collapsed here and that AdaBN already captures the safe part of the adaptation, it isn't pursued.
+# result: Tent lowers every member's out-of-fold accuracy and pushes the test predictions towards
+# "mask" (all changed labels go from no mask to mask)

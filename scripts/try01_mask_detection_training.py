@@ -1,47 +1,15 @@
-# Converted from mask_detection_training.ipynb as of git commit 4ab70ab (try 1).
-# Writes submission.csv, renamed by hand to submission1.csv.
-#
-# Every "# %%" line starts one notebook cell, in the notebook's order; "# %% [markdown]"
-# cells hold the notebook's markdown text as comments. The code of every cell is the
-# notebook's code, unchanged. The only addition is the block right below.
-#
-# Run it from the repository root, or from any folder inside it (the code finds the
-# root by looking for train.txt):
-#     python scripts/try01_mask_detection_training.py
-# It also runs cell by cell in VS Code's Interactive Window.
-
-# --- script-only addition (not in the notebook) -------------------------------------
-# Outside Jupyter, draw figures off-screen: plt.show() then doesn't open a window and
-# block the run. The notebook's own savefig calls still save every figure to disk.
-import sys
-import warnings
+# try 1: a residual CNN on 64-band log-mel spectrograms. 5-fold cross-validation on train.txt picks
+# the number of epochs; then 5 models are retrained on all 9000 labelled clips and averaged
+# run: python scripts/try01_mask_detection_training.py
 
 import matplotlib
 
-if "ipykernel" not in sys.modules:
-    matplotlib.use("Agg")
-    warnings.filterwarnings("ignore", message=".*non-interactive.*cannot be shown")
-# -------------------------------------------------------------------------------------
-
-
-# %% [markdown]
-# # Surgical mask detection
-#
-# This notebook mirrors the local training approach in `mask_detector.py`. It uses only the supplied audio and labels; all CNN weights are initialized from scratch.
-#
-# The workflow first cross-validates on `train.txt` to choose a training duration. Only after that stage does it refit the final ensemble on `train.txt` plus `validation.txt`, then save a local `submission.csv` matching the sample format. The training cells can take a while; run the final `main()` cell when ready.
-#
-
-
-# %%
-"""Train a residual CNN on audio mel-spectrograms and save local predictions."""
+matplotlib.use("Agg")     # figures are saved to files, never shown in a window
 
 import csv
 import wave
 from pathlib import Path
 
-import matplotlib
-matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 import torch
@@ -51,18 +19,10 @@ from torch.utils.data import DataLoader, TensorDataset
 
 
 
-
-
-# %% [markdown]
-# ## Settings and paths
-#
-
-
-# %%
 # ------------------------------------------------------------
 # paths and training settings
 # ------------------------------------------------------------
-# In notebooks, __file__ is unavailable. Locate the workspace by its manifests.
+# the repository root is the first folder (here or above) that holds train.txt
 ROOT_DIR = Path.cwd().resolve()
 if not (ROOT_DIR / "train.txt").exists():
     for parent in (ROOT_DIR, *ROOT_DIR.parents):
@@ -76,87 +36,65 @@ TRAIN_DIR = ROOT_DIR / "train" / "train"
 VALIDATION_DIR = ROOT_DIR / "validation" / "validation"
 TEST_DIR = ROOT_DIR / "test" / "test"
 OUTPUT_DIR = ROOT_DIR / "mask_model_output"
-SUBMISSION_FILE = ROOT_DIR / "submission.csv"
+SUBMISSION_FILE = ROOT_DIR / "submissions" / "submission.csv"
 AUGMENTATION_PLOT = OUTPUT_DIR / "augmentation_example.png"
 LOSS_PLOT = OUTPUT_DIR / "loss.png"
 ACCURACY_PLOT = OUTPUT_DIR / "accuracy.png"
 
-SAMPLE_RATE = 16_000
-FFT_SIZE = 512
-HOP_SIZE = 160
-MEL_BINS = 64
+SAMPLE_RATE = 16_000  # every clip is 1 s of 16 kHz audio
+FFT_SIZE = 512  # 32 ms analysis window
+HOP_SIZE = 160  # 10 ms between frames, so 101 frames per clip
+MEL_BINS = 64  # frequency bands of the mel spectrogram
 FOLDS = 5
 BATCH_SIZE = 64
 EPOCHS = 50
-EARLY_STOPPING = 10
+EARLY_STOPPING = 10  # stop a fold after this many epochs without a better validation loss
 LEARNING_RATE = 1e-3
-SEED = 42
+SEED = 42                    # fixes the split into folds; nothing else is seeded
 
 DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 print(DEVICE)
 
 
 
-# %% [markdown]
-# ## Audio preparation and mel features
-#
-
-
-# %%
 # ------------------------------------------------------------
 # read manifests and convert audio into mel-spectrograms
 # ------------------------------------------------------------
 def read_manifest(path, has_labels):
-    names = []
-    labels = []
-
+    # file names (and their 0/1 labels) from a manifest: train.txt lines are "name.wav,label",
+    # test.txt lines are just "name.wav"
+    names, labels = [], []
     with path.open("r", newline="", encoding="utf-8-sig") as file:
         for row in csv.reader(file):
             if not row:
-                continue
-
-            name = row[0].strip()
+                continue                      # blank line at the end of the file
+            names.append(row[0].strip())
             if has_labels:
-                try:
-                    label = int(row[1])
-                except (IndexError, ValueError):
-                    if name.lower() in ("name", "filename"):
-                        continue
-                    raise ValueError(f"Invalid label row in {path}: {row}") from None
-
-                if label not in (0, 1):
-                    raise ValueError(f"Expected label 0 or 1, got {label}")
-                labels.append(label)
-
-            names.append(name)
-
-    if not names:
-        raise ValueError(f"No files listed in {path}")
+                labels.append(int(row[1]))
     return names, np.asarray(labels, dtype=np.int64) if has_labels else None
 
 
 def load_audio(path):
     with wave.open(str(path), "rb") as wav_file:
         channels = wav_file.getnchannels()
-        sample_width = wav_file.getsampwidth()
         sample_rate = wav_file.getframerate()
+        # 16-bit PCM samples, scaled to [-1, 1)
         audio = np.frombuffer(
             wav_file.readframes(wav_file.getnframes()), dtype="<i2"
         ).astype(np.float32) / 32768.0
 
-    if sample_width != 2:
-        raise ValueError(f"Expected 16-bit PCM audio: {path}")
-    if audio.size == 0:
-        raise ValueError(f"Audio file is empty: {path}")
+    # stereo is averaged to mono
     if channels > 1:
         audio = audio.reshape(-1, channels).mean(axis=1)
 
+    # other sample rates are resampled by linear interpolation
     if sample_rate != SAMPLE_RATE:
         old_times = np.arange(audio.size) / sample_rate
         new_size = round(audio.size * SAMPLE_RATE / sample_rate)
         new_times = np.arange(new_size) / SAMPLE_RATE
         audio = np.interp(new_times, old_times, audio).astype(np.float32)
 
+    # cut or zero-pad to exactly one second, so every clip has the same size
     if audio.size > SAMPLE_RATE:
         audio = audio[:SAMPLE_RATE]
     elif audio.size < SAMPLE_RATE:
@@ -165,12 +103,15 @@ def load_audio(path):
 
 
 def make_mel_filterbank():
+    # mel scale: m = 2595 log10(1 + f / 700). The bands are equally spaced in mel, so they are
+    # narrow at low frequencies and wide at high ones, roughly like human hearing
     mel_max = 2595.0 * np.log10(1.0 + (SAMPLE_RATE / 2) / 700.0)
     mel_points = np.linspace(0.0, mel_max, MEL_BINS + 2)
     hz_points = 700.0 * (10.0 ** (mel_points / 2595.0) - 1.0)
     frequencies = np.linspace(0.0, SAMPLE_RATE / 2, FFT_SIZE // 2 + 1)
     filters = np.zeros((MEL_BINS, len(frequencies)), dtype=np.float32)
 
+    # each filter is a triangle that rises from one band edge to the centre and falls to the next
     for index in range(MEL_BINS):
         low, center, high = hz_points[index : index + 3]
         rising = (frequencies - low) / max(center - low, 1e-12)
@@ -181,12 +122,17 @@ def make_mel_filterbank():
 
 
 def make_spectrogram(audio, filters):
+    # pad by half a window so the first and last frames are centred on the clip's ends
     padding = FFT_SIZE // 2
     audio = np.pad(audio, (padding, padding), mode="reflect")
+    # overlapping windows of FFT_SIZE samples, one every HOP_SIZE samples
     frames = np.lib.stride_tricks.sliding_window_view(audio, FFT_SIZE)[::HOP_SIZE]
+    # Hann window against spectral leakage, then the FFT
     spectrum = np.fft.rfft(frames * np.hanning(FFT_SIZE), axis=1)
     power = spectrum.real**2 + spectrum.imag**2
-    mel_power = power @ filters.T
+    mel_power = power @ filters.T  # power summed inside each mel band
+    # log compresses the huge range of power values; the floor avoids log(0).
+    # Shape (1, mel bins, frames): one input channel for the CNN
     return np.log(np.maximum(mel_power, 1e-10)).T[np.newaxis].astype(np.float32)
 
 
@@ -202,16 +148,11 @@ def load_spectrograms(directory, names, filters):
 
 
 
-
-# %% [markdown]
-# ## Stratified cross-validation folds
-#
-
-
-# %%
 # ------------------------------------------------------------
 # split the labelled data into balanced folds
 # ------------------------------------------------------------
+# Stratified folds: masked and unmasked clips are dealt out separately, so every fold
+# has the same class balance. The seed fixes the split, so every run uses the same folds.
 def make_folds(labels):
     rng = np.random.default_rng(SEED)
     folds = [[] for _ in range(FOLDS)]
@@ -227,16 +168,11 @@ def make_folds(labels):
 
 
 
-
-# %% [markdown]
-# ## Residual CNN
-#
-
-
-# %%
 # ------------------------------------------------------------
 # residual CNN for classifying a spectrogram
 # ------------------------------------------------------------
+# Two 3x3 convolutions plus a shortcut (y = F(x) + x), then 2x2 max pooling that halves
+# both the frequency and the time axis. The shortcut makes deeper networks easier to train.
 class ResidualBlock(nn.Module):
     def __init__(self, input_channels, output_channels):
         super().__init__()
@@ -251,6 +187,7 @@ class ResidualBlock(nn.Module):
         if input_channels == output_channels:
             self.skip = nn.Identity()
         else:
+            # a 1x1 convolution matches the channel count when it changes
             self.skip = nn.Sequential(
                 nn.Conv2d(input_channels, output_channels, 1, bias=False),
                 nn.BatchNorm2d(output_channels),
@@ -264,6 +201,8 @@ class ResidualBlock(nn.Module):
         return self.pool(self.activation(features))
 
 
+# Three residual blocks (32, 64, 128 channels), average pooling to a fixed 4x6 grid,
+# then a small classifier that outputs one logit: > 0 means mask.
 class MaskCNN(nn.Module):
     def __init__(self):
         super().__init__()
@@ -277,7 +216,7 @@ class MaskCNN(nn.Module):
             nn.Flatten(),
             nn.Linear(128 * 4 * 6, 128),
             nn.ReLU(inplace=True),
-            nn.Dropout(0.35),
+            nn.Dropout(0.35),  # randomly zeroes features during training against overfitting
             nn.Linear(128, 1),
         )
 
@@ -286,25 +225,20 @@ class MaskCNN(nn.Module):
 
 
 
-
-
-# %% [markdown]
-# ## Augmentation, training, evaluation, and plots
-#
-
-
-# %%
 # ------------------------------------------------------------
 # training and evaluation for one epoch
 # ------------------------------------------------------------
+# random augmentation on the GPU, on a whole batch at once: each spectrogram is resampled along the
+# time axis (grid_sample)
 def augment_spectrograms(spectrograms):
     batch_size, _, mel_bins, frames = spectrograms.shape
 
-    # Stretch/squeeze time slightly and shift the utterance along the time axis.
+    # stretch/squeeze time slightly and shift the utterance along the time axis.
     speed = torch.empty(batch_size, device=spectrograms.device).uniform_(0.85, 1.15)
     shift = torch.randint(-8, 9, (batch_size, 1), device=spectrograms.device)
     time = torch.arange(frames, device=spectrograms.device).float().view(1, -1)
     source_time = (time - shift) * speed.view(-1, 1)
+    # grid_sample wants coordinates in [-1, 1]
     x_grid = 2.0 * source_time / max(frames - 1, 1) - 1.0
 
     mel_axis = torch.linspace(-1.0, 1.0, mel_bins, device=spectrograms.device)
@@ -328,6 +262,7 @@ def train_epoch(model, loader, optimizer, loss_function, mean, std):
         spectrograms = augment_spectrograms(spectrograms)
         labels = labels.to(DEVICE)
 
+        # one gradient step on the batch
         optimizer.zero_grad(set_to_none=True)
         logits = model(spectrograms)
         loss = loss_function(logits, labels)
@@ -357,6 +292,7 @@ def evaluate(model, loader, loss_function, mean, std):
             total_loss += loss_function(logits, labels).item() * labels.size(0)
             correct += ((logits >= 0) == labels.bool()).sum().item()
             total += labels.size(0)
+            # sigmoid turns the logit into the probability of a mask
             probabilities.extend(torch.sigmoid(logits).cpu().numpy())
 
     return total_loss / total, correct / total, np.asarray(probabilities)
@@ -432,21 +368,10 @@ def plot_training_curves(histories, metric, file_path, title, y_label):
     plt.close(figure)
 
 
-
-
-
-# %% [markdown]
-# ## Cross-validation and final refit
-#
-
-
-# %%
 # ------------------------------------------------------------
 # cross-validate, refit on all labels, and save local outputs
 # ------------------------------------------------------------
 def main():
-    torch.manual_seed(SEED)
-    np.random.seed(SEED)
     print(f"using device: {DEVICE}")
 
     train_names, train_labels = read_manifest(TRAIN_LABELS, has_labels=True)
@@ -482,6 +407,8 @@ def main():
         fold_features = train_features[validation_indices]
         fold_labels = train_labels[validation_indices]
 
+        # normalize each mel band with the mean and spread of the training clips of this fold
+        # (computed without the held-out fold, so its score stays honest)
         mean = fold_training_features.mean(dim=(0, 1, 3), keepdim=True).to(DEVICE)
         std = fold_training_features.std(
             dim=(0, 1, 3), unbiased=False, keepdim=True
@@ -512,6 +439,7 @@ def main():
             optimizer, T_max=EPOCHS, eta_min=1e-5
         )
 
+        # early stopping: keep the predictions of the epoch with the lowest validation loss
         best_loss = float("inf")
         best_epoch = 0
         stale_epochs = 0
@@ -546,6 +474,7 @@ def main():
             if valid_loss < best_loss:
                 best_loss = valid_loss
                 best_epoch = epoch
+                # out-of-fold: each clip is predicted by the model that never trained on it
                 out_of_fold[validation_indices] = valid_probabilities
                 stale_epochs = 0
             else:
@@ -554,13 +483,11 @@ def main():
             if stale_epochs >= EARLY_STOPPING:
                 break
 
-        if best_epoch == 0:
-            raise RuntimeError(f"No validation epoch completed for fold {fold_number}")
-
         fold_histories.append(history)
         best_epochs.append(best_epoch)
         print(f"best validation loss: {best_loss:.4f} at epoch {best_epoch}")
 
+    # accuracy over all 8000 out-of-fold predictions: the local estimate of the test accuracy
     oof_accuracy = np.mean((out_of_fold >= 0.5) == train_labels.numpy())
     print(f"\ntraining-set out-of-fold accuracy: {oof_accuracy:.4f}")
     plot_training_curves(
@@ -574,8 +501,8 @@ def main():
         "Accuracy",
     )
 
-    # Use cross-validation to choose a training duration, then refit every
-    # ensemble member using both the training and validation examples.
+    # use cross-validation to choose a training duration, then refit every ensemble member
+    # using both the training and validation examples
     final_epochs = max(1, int(np.median(best_epochs)))
     all_features = torch.cat((train_features, validation_features))
     all_labels = torch.cat((train_labels, validation_labels))
@@ -596,7 +523,6 @@ def main():
     test_predictions = []
 
     for model_number in range(1, FOLDS + 1):
-        torch.manual_seed(SEED + model_number)
         model = MaskCNN().to(DEVICE)
         optimizer = torch.optim.AdamW(
             model.parameters(), lr=LEARNING_RATE, weight_decay=1e-4
@@ -627,6 +553,7 @@ def main():
         )
         test_predictions.append(predict(model, test_features, mean, std))
 
+    # the ensemble: the average probability of the five final models, labelled mask at >= 0.5
     average_predictions = np.mean(test_predictions, axis=0)
     with SUBMISSION_FILE.open("w", newline="", encoding="utf-8") as file:
         writer = csv.writer(file)
@@ -639,16 +566,5 @@ def main():
     print(f"saved local submission to {SUBMISSION_FILE}")
 
 
-
-
-
-# %% [markdown]
-# ## Run the full pipeline
-#
-# Run this last cell after the setup and function-definition cells. It performs five-fold cross-validation on the training split, writes the augmentation/loss/accuracy plots, refits five fresh models on all labeled training and validation audio, and saves `submission.csv` in the workspace using the same comma-separated `name,label` header as the provided sample. It does not upload anything to Kaggle.
-#
-
-
-# %%
 main()
 

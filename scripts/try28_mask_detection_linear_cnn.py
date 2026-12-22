@@ -1,82 +1,10 @@
-# Script version of mask_detection_linear_cnn.ipynb (try 28).
-# Trains a fifth ensemble member, E: member A's residual CNN on linear-frequency, 3-channel
-# spectrograms (three window lengths) instead of one mel spectrogram. Stage 1 trains it from
-# scratch on the labelled clips (SWA + mixup + augmentation), with a check after fold 1;
-# stage 2 fine-tunes it with pseudo-labels + DANN, as tries 25-27. Writes submission27.csv:
-# the base ensemble's four members + E, 1/5 each, with AdaBN. Saves new files only
-# (cnn_linear_*). A stopped run continues at the first unfinished fold.
-#
-# Every "# %%" line starts one notebook cell, in the notebook's order; "# %% [markdown]"
-# cells hold the notebook's markdown text as comments. The only addition is the block
-# right below.
-#
-# Run it from the repository root, or from any folder inside it:
-#     python scripts/try28_mask_detection_linear_cnn.py
-
-# --- script-only addition (not in the notebook) -------------------------------------
-# Outside Jupyter, draw figures off-screen: plt.show() then doesn't open a window and
-# block the run. The notebook's own savefig calls still save every figure to disk.
-import sys
-import warnings
+# try 28 (not submitted): a fifth member E, member A's residual CNN on linear-frequency, 3-channel
+# spectrograms (windows of 8, 32 and 64 ms) instead of one mel spectrogram
+# run: python scripts/try28_mask_detection_linear_cnn.py
 
 import matplotlib
 
-if "ipykernel" not in sys.modules:
-    matplotlib.use("Agg")
-    warnings.filterwarnings("ignore", message=".*non-interactive.*cannot be shown")
-# -------------------------------------------------------------------------------------
-
-
-# %% [markdown]
-# # Surgical mask detection: try 28, a fifth member on linear-frequency spectrograms
-#
-# | submission | method | public test |
-# |---|---|---|
-# | 17 | members A + B + C + D with AdaBN, D retrained with pseudo-labels | 0.843 |
-# | 21 | as 17, D and C fine-tuned with DANN | 0.852 |
-# | 24 | as 21, B fine-tuned with pseudo-labels + DANN | **0.853** |
-# | 25, 26 | as 24, then A, then C fine-tuned with pseudo-labels + DANN | (not known when this was written) |
-#
-# ## Why a new member
-#
-# The last tries improved the four existing members one at a time, for a few tenths of a point each. Those members come in two pairs that make nearly the same predictions: on the test set A and B (both on mel spectrograms) correlate at 0.90, C and D (both SincNets) at 0.95. Better versions of the same four models can't fix the clips that both pairs get wrong; a model that sees the sound differently can.
-#
-# ## Why linear-frequency, 3-channel spectrograms
-#
-# This is the input that won the original challenge on this task (ComParE 2020, Mask Sub-Challenge; Szep & Hariri, 80.1% balanced accuracy on their test set, against a 71.8% baseline). They compared linear and logarithmic frequency scales, and linear, 3-channel spectrograms were best. Their explanation: a logarithmic scale spends much of its resolution below 1 kHz, while their networks looked mostly at 3–5 kHz, where a mask changes the sound most. **A and B use the mel scale, which is such a scale.**
-#
-# * **Linear scale:** 128 bands of equal width from 0 to 8 kHz. On the mel scale, about 45 of the 128 bands lie below 1 kHz; here it is 16, and the 3–5 kHz region gets 32 bands.
-# * **3 channels = 3 window lengths** (8, 32 and 64 ms). A short window shows *when* things happen (the burst of a "t" or "k"), a long one shows *which frequencies* (the harmonics of the voice). One spectrogram has to choose; three channels give the network all of them, aligned in time and frequency.
-#
-# Their networks were pretrained on ImageNet, which this project's rules don't allow. Only the input is borrowed here; the network is trained from scratch on the competition's data.
-#
-# ## Does it join the ensemble, and does it get all the tricks?
-#
-# **Yes, as a fifth member, E**, next to A, B, C and D with 1/5 of the weight each. It replaces nobody, because the point is to add a different opinion.
-#
-# **Yes, all the tricks, in the order that worked:**
-#
-# | stage | what | why |
-# |---|---|---|
-# | 1. from scratch, **labelled clips only** | augmentation (EQ/tilt, time and frequency warp, SpecAugment), mixup, SWA | as A (try 8) |
-# | 2. fine-tuning | pseudo-labels + DANN | as B (try 25) and A (try 26) |
-# | prediction | test-time augmentation (7 views), AdaBN on the test set | as every member |
-#
-# Pseudo-labels are kept out of stage 1 on purpose. They are the current ensemble's own answers: a model trained on them from the start learns to copy the ensemble, and a copy adds nothing to it. After stage 1, E has its own view of the problem; stage 2 then only adapts it to the test recordings. Both versions are saved and compared at the end.
-#
-# ## The check after fold 1
-#
-# Stage 1 takes most of the time, so fold 1 decides whether the rest is worth it. The run **stops** if, on fold 1's 1800 held-out clips, E is weaker than the original A **and** adding it to the ensemble doesn't improve the ensemble. One of the two is enough to continue: a model that is weaker alone can still help if its mistakes are different. (`IGNORE_CHECK = True` continues anyway.)
-#
-# If the run is interrupted, running the notebook again continues after the last finished fold.
-#
-# Runtime on the GTX 1650: about 1 hour until the fold-1 check, about 7 hours in total.
-#
-# **Files:** `cnn_linear_fold_model_*.pt`, `cnn_linear_probabilities.npz` (stage 1), `cnn_linear_pseudo_dann_fold_model_*.pt`, `cnn_linear_pseudo_dann_probabilities.npz` (stage 2); nothing existing is overwritten. **Submission:** `submission27.csv`.
-
-
-# %%
-"""Try 28: member E, a CNN on linear-frequency 3-channel spectrograms; submission27.csv."""
+matplotlib.use("Agg")     # figures are saved to files, never shown in a window
 
 import csv
 import time
@@ -88,16 +16,12 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 from torch.optim.swa_utils import AveragedModel, update_bn
-from torch.utils.data import DataLoader, TensorDataset
 
 
-# %% [markdown]
-# ## Settings and paths
-#
-# `BASE_ENSEMBLE` is the submission whose four members E joins. It is set to 24, the best one with a known score. **If submission 25 or 26 scored higher, change it to "25" or "26"**; only the last cell depends on it (and the fold-1 check), so it can also be changed after the training.
+# BASE_ENSEMBLE is the submission whose four members E joins (24: the best with a known score
+# when this was written)
 
 
-# %%
 # ------------------------------------------------------------
 # paths and settings
 # ------------------------------------------------------------
@@ -105,6 +29,7 @@ BASE_ENSEMBLE = "24"         # "24", "25" or "26": the four members E is added t
 E_VERSION = "pseudo_dann"    # E in the submission: "pseudo_dann" (stage 2) or "labelled" (stage 1)
 IGNORE_CHECK = False         # True: train all folds even if fold 1 doesn't pass the check
 
+# the repository root is the first folder (here or above) that holds train.txt
 ROOT_DIR = Path.cwd().resolve()
 if not (ROOT_DIR / "train.txt").exists():
     for parent in (ROOT_DIR, *ROOT_DIR.parents):
@@ -122,7 +47,7 @@ STAGE2_FOLD_MODEL = "cnn_linear_pseudo_dann_fold_model_{}.pt"
 STAGE2_PROBABILITIES = OUTPUT_DIR / "cnn_linear_pseudo_dann_probabilities.npz"
 INPUT_PLOT = OUTPUT_DIR / "cnn_linear_input.png"
 TRAINING_PLOT = OUTPUT_DIR / "cnn_linear_training.png"
-SUBMISSION_FILE = ROOT_DIR / "submission27.csv"
+SUBMISSION_FILE = ROOT_DIR / "submissions" / "submission27.csv"
 
 # input features
 WINDOWS = (128, 512, 1024)   # samples = 8, 32 and 64 ms: one channel each
@@ -146,9 +71,6 @@ LAMBDA_MAX = 0.5             # strength of the gradient reversal at the end of t
 LAMBDA_GAMMA = 10.0          # ramp shape: lambda = LAMBDA_MAX * (2 / (1 + exp(-10 p)) - 1)
 DOMAIN_BATCH = 16            # labelled clips and test clips per step, each
 PROBE_STEPS = 400            # logistic-regression probe of the domain gap
-SEED = 42
-
-# saved members: (file, out-of-fold key, AdaBN test key)
 SWA_KEYS = ("out_of_fold_swa", "test_swa_tta_adabn")
 MEMBER_FILES = {
     "A": ("cnn_swa_probabilities.npz", *SWA_KEYS),
@@ -167,22 +89,21 @@ ENSEMBLES = {                # submission number: its members, 1/4 each
 BLUE, ORANGE, GRAY, GREEN = "#257de0", "#f47230", "#9a9a9a", "#2a9d5c"
 
 
-# %% [markdown]
-# ## The code shared with member A
-#
-# The definition cells of try 8 (everything before its "Load audio" cell) are run in their own namespace. E uses A's residual blocks, augmentation, mixup, optimiser, test-time augmentation and AdaBN unchanged, so the two models differ only in their input.
-#
-# The augmentation needs no changes for three channels: every clip gets one random EQ curve, one warp and one SpecAugment mask, applied to all its channels alike. The frequency warp even becomes more realistic, since stretching a *linear* frequency axis by 10% is what a 10% shorter vocal tract does.
+# E uses A's residual blocks, augmentation, mixup, optimizer, TTA and AdaBN unchanged (from try 8's
+# definitions), so the two models differ only in their input
 
 
-# %%
 # ------------------------------------------------------------
 # load try 8's definitions
 # ------------------------------------------------------------
+# to use exactly the same models, features and test-time augmentation as when a member was trained,
+# the definitions of its training script
 def load_definitions(script_name):
-    """Run a training script's definition cells (up to its 'Load audio' cell) in a namespace."""
+    # run a training script's definition parts (everything above its end-of-definitions marker) in a
+    # namespace
     source = (SCRIPTS_DIR / script_name).read_text(encoding="utf-8")
-    source = source[: source.index("# %% [markdown]\n# ## Load audio")]
+    # everything above the marker line
+    source = source[: source.index("# ===== end of definitions: everything below loads the data and trains =====")]
     namespace = {"__name__": f"definitions of {script_name}"}
     exec(compile(source, script_name, "exec"), namespace)
     return namespace
@@ -195,15 +116,10 @@ print(f"device {DEVICE}; peak learning rate {m['LEARNING_RATE']}, SWA learning r
       f"weight decay {m['WEIGHT_DECAY']}, mixup alpha {m['MIXUP_ALPHA']}")
 
 
-# %% [markdown]
-# ## The input: three linear-frequency spectrograms per clip
-#
-# For each window length: power spectrum, divided by the window's energy (so the three channels have comparable levels), summed into `BANDS` equal-width triangular bands, log. As for A, one number per clip (its mean over everything) is subtracted to remove loudness.
-#
-# All 12 000 clips are stored once, in half precision (about 1 GB), and batches are picked by index. Storing copies per fold, as the earlier notebooks do, would need several GB with three channels.
+# for each window length: power spectrum divided by the window's energy (so the three channels have
+# comparable levels), summed into BANDS equal-width triangular bands, log
 
 
-# %%
 # ------------------------------------------------------------
 # linear-frequency, multi-window log spectrograms
 # ------------------------------------------------------------
@@ -218,7 +134,8 @@ def make_linear_filterbank(bands=None):
 
 
 def make_spectrograms(audio, filters):
-    """(clips, samples) on DEVICE -> (clips, windows, bands, frames), log power, per-clip mean removed."""
+    # (clips, samples) on DEVICE -> (clips, windows, bands, frames), log power, per-clip mean
+    # removed
     channels = []
     for size in WINDOWS:
         window = torch.hann_window(size, periodic=False, device=audio.device)
@@ -231,7 +148,7 @@ def make_spectrograms(audio, filters):
 
 
 def load_features(files):
-    """Half-precision spectrograms of all files, computed on DEVICE in small batches."""
+    # half-precision spectrograms of all files, computed on DEVICE in small batches
     filters = make_linear_filterbank().to(DEVICE)
     features = None
     for first in range(0, len(files), 200):
@@ -243,13 +160,10 @@ def load_features(files):
     return features
 
 
-# %% [markdown]
-# ## The model, and helpers for the indexed data
-#
-# `LinearCNN` is A's network with three input channels: three residual blocks (32, 64, 128 channels), average pooling to 4 frequency × 6 time cells, a 128-number embedding, dropout, one logit. Every (channel, band) pair gets its own mean and standard deviation, computed on the fold's training clips.
+# LinearCNN: A's network with three input channels; every (channel, band) pair gets its own mean
+# and standard deviation
 
 
-# %%
 # ------------------------------------------------------------
 # member E's network; batches, normalisation, small metrics
 # ------------------------------------------------------------
@@ -267,22 +181,22 @@ class LinearCNN(nn.Module):
 
 
 def embed(model, inputs):
-    """Forward pass up to the embedding: (batch, 128). inputs: normalised spectrograms."""
+    # forward pass up to the embedding: (batch, 128)
     return model.classifier[:3](model.features(inputs))            # flatten, linear, activation
 
 
 def classify(model, embedding):
-    """The rest of the forward pass: embedding -> logit."""
+    # the rest of the forward pass: embedding -> logit
     return model.classifier[3:](embedding).squeeze(1)              # dropout, linear
 
 
 def pick(indices):
-    """Raw spectrograms of these clips (0-8999 labelled, 9000-11999 test), full precision, on DEVICE."""
+    # raw spectrograms of these clips (0-8999 labelled, 9000-11999 test), full precision, on DEVICE
     return features[torch.as_tensor(indices)].to(DEVICE).float()
 
 
 def index_batches(indices, shuffle):
-    """Batches of clip indices; a shuffled pass drops the last, smaller batch."""
+    # batches of clip indices; a shuffled pass drops the last, smaller batch
     indices = torch.as_tensor(indices)
     if shuffle:
         indices = indices[torch.randperm(len(indices))]
@@ -291,7 +205,7 @@ def index_batches(indices, shuffle):
 
 
 def normalization_stats(indices):
-    """Mean and standard deviation per channel and band over these clips: (1, windows, bands, 1)."""
+    # mean and standard deviation per channel and band over these clips: (1, windows, bands, 1)
     total = squares = 0.0
     for batch in index_batches(indices, shuffle=False):
         values = pick(batch).double()
@@ -304,7 +218,7 @@ def normalization_stats(indices):
 
 
 def recompute_batchnorm(swa_model, indices, mean, std):
-    """BatchNorm statistics of the averaged model on the clean normalised training clips."""
+    # BatchNorm statistics of the averaged model on the clean normalised training clips
     update_bn(((pick(batch) - mean) / std for batch in index_batches(indices, shuffle=False)), swa_model)
     averaged = swa_model.module
     averaged.eval()
@@ -320,12 +234,12 @@ def accuracy(probabilities, truth):
 
 
 def log_loss(probabilities, truth):
-    probabilities = np.clip(probabilities, 1e-6, 1 - 1e-6)
+    probabilities = np.clip(probabilities, 1e-6, 1 - 1e-6)  # avoid log(0)
     return float(-np.mean(truth * np.log(probabilities) + (1 - truth) * np.log(1 - probabilities)))
 
 
 def predict_all(model, fold_indices, mean, std):
-    """Held-out fold (TTA) and test set (plain, TTA, TTA + AdaBN)."""
+    # held-out fold (TTA) and test set (plain, TTA, TTA + AdaBN)
     adapted = m["adapt_batchnorm"](model, test_features, mean, std)
     return {"held_out": m["predict_tta"](model, features[fold_indices], mean, std),
             "swa_plain": m["predict"](model, test_features, mean, std),
@@ -334,7 +248,7 @@ def predict_all(model, fold_indices, mean, std):
 
 
 def finished_fold(path, settings, fold_indices):
-    """A fold saved by an earlier, interrupted run with the same settings, or None."""
+    # A fold saved by an earlier, interrupted run with the same settings, or None
     if not path.exists():
         return None
     saved = torch.load(path, map_location="cpu", weights_only=False)
@@ -347,18 +261,15 @@ def finished_fold(path, settings, fold_indices):
 print(f"LinearCNN: {m['count_parameters'](LinearCNN()):,} parameters (A: {m['count_parameters'](m['MaskCNN']()):,})")
 
 
-# %% [markdown]
-# ## Load audio, folds and the saved members
-#
-# Labelled clips in the order train.txt, then validation.txt, then the 3000 test clips. The folds are the same as every other member's (checked against A's checkpoint). Each ensemble that will be used must reproduce its submission file exactly.
+# ===== end of definitions: everything below loads the data and trains =====
+
+# labelled clips (train.txt, then validation.txt), then the 3000 test clips; the folds must match
+# A's checkpoint, and each ensemble used must reproduce its submission file exactly
 
 
-# %%
 # ------------------------------------------------------------
 # spectrograms, folds, saved predictions
 # ------------------------------------------------------------
-torch.manual_seed(SEED)
-np.random.seed(SEED)
 start = time.time()
 train_names, train_labels = m["read_manifest"](m["TRAIN_LABELS"], has_labels=True)
 validation_names, validation_labels = m["read_manifest"](m["VALIDATION_LABELS"], has_labels=True)
@@ -383,7 +294,7 @@ def load_member(key):
 
 
 def read_submission(number):
-    with (ROOT_DIR / f"submission{number}.csv").open(encoding="utf-8") as file:
+    with (ROOT_DIR / "submissions" / f"submission{number}.csv").open(encoding="utf-8") as file:
         rows = {row["name"]: int(row["label"]) for row in csv.DictReader(file)}
     return np.array([rows[name] for name in test_names])
 
@@ -392,7 +303,7 @@ members = {key: load_member(key) for key in MEMBER_FILES if (OUTPUT_DIR / MEMBER
 
 
 def ensemble(number):
-    """(out-of-fold, test) probabilities of a submission's ensemble, checked against its file."""
+    # (out-of-fold, test) probabilities of a submission's ensemble, checked against its file
     oof = np.mean([members[key][0] for key in ENSEMBLES[number]], axis=0)
     test = np.mean([members[key][1] for key in ENSEMBLES[number]], axis=0)
     assert np.array_equal(read_submission(number), test >= 0.5), f"members don't reproduce submission {number}"
@@ -405,13 +316,10 @@ print(f"spectrograms {tuple(features.shape)}, {features.numel() * 2 / 2**30:.1f}
       f"{time.time() - start:.0f} s")
 
 
-# %% [markdown]
-# ## What A sees and what E sees
-#
-# The same clip as A's mel spectrogram and as E's three channels. In the mel picture the region above 3 kHz, where a mask acts most, is squeezed into the top third.
+# plot one clip as A's mel spectrogram and as E's three channels; on the mel scale the region
+# above 3 kHz, where a mask acts most, is squeezed into the top third
 
 
-# %%
 # ------------------------------------------------------------
 # figure: one clip as mel and as linear spectrograms
 # ------------------------------------------------------------
@@ -433,18 +341,11 @@ for number, (axis, (title, picture)) in enumerate(zip(axes, pictures)):
     axis.set_xlabel("time frame (10 ms)")
     axis.set_title(title, fontsize=10)
 figure.savefig(INPUT_PLOT, dpi=130)
-plt.show()
+plt.close("all")
+# stage 1, A's recipe: mixup then augmentation, AdamW with warmup and a cosine to the SWA rate, then
+# the weights of the last epochs averaged
 
 
-# %% [markdown]
-# ## Stage 1: training from scratch on the labelled clips
-#
-# A's recipe: every batch gets mixup, then augmentation; AdamW with warmup and a cosine learning rate down to the SWA rate at epoch `SWA_START`; then a constant rate while the weights of the last 40 epochs are averaged (SWA).
-#
-# No pseudo-labels and no test clips are used here, except for the predictions at the end. Every finished fold is saved with its predictions, so an interrupted run continues from there.
-
-
-# %%
 # ------------------------------------------------------------
 # stage 1: one fold from scratch
 # ------------------------------------------------------------
@@ -458,13 +359,13 @@ def train_stage1(fold_number, fold_indices):
     if saved is not None:
         print(f"stage 1, fold {fold_number}: already trained, loaded from {path.name}")
         return saved
-
-    torch.manual_seed(SEED + fold_number)
     training_indices = np.setdiff1d(np.arange(LABELLED), fold_indices)
     targets_by_index = torch.from_numpy(labels)
     mean, std = normalization_stats(training_indices)
     loss_function = m["make_loss_function"](targets_by_index[training_indices])
     model = LinearCNN().to(DEVICE)
+    # SWA (stochastic weight averaging): at a constant learning rate the weights keep moving around
+    # a good region
     swa_model = AveragedModel(model)
     optimizer, scheduler = m["make_optimizer"](model, EPOCHS)
     history = {"epoch": [], "train_loss": [], "held_out_accuracy": []}
@@ -511,13 +412,10 @@ def report_stage1(fold_number, fold_indices, result):
     return scores
 
 
-# %% [markdown]
-# ## Fold 1 and the check
-#
-# E is compared with the original A (try 8: also trained from scratch on the labelled clips only, so the comparison is fair), and the base ensemble with and without E. 1800 clips give an uncertainty of roughly ±0.7 points on such a difference, so this catches a model that clearly doesn't work, not a small difference.
+# Stop after fold 1 if E is weaker than the original A on fold 1's 1800 held-out clips and adding
+# it doesn't improve the ensemble (1800 clips give about +-0.7 points of uncertainty).
 
 
-# %%
 # ------------------------------------------------------------
 # fold 1, then decide
 # ------------------------------------------------------------
@@ -532,16 +430,12 @@ else:
                        "Stopped here on purpose; set IGNORE_CHECK = True to train the other folds anyway.")
 
 
-# %% [markdown]
-# ## Stage 1: the other folds
 
-
-# %%
 # ------------------------------------------------------------
 # stage 1, folds 2-5
 # ------------------------------------------------------------
 def combine(results):
-    """Out-of-fold array and fold-averaged test predictions of a list of 5 fold results."""
+    # out-of-fold array and fold-averaged test predictions of a list of 5 fold results
     oof = np.zeros(LABELLED, dtype=np.float32)
     for fold_indices, result in zip(folds, results):
         oof[fold_indices] = result["predictions"]["held_out"]
@@ -560,13 +454,10 @@ print(f"stage 1, out of fold on all {LABELLED} clips: E {accuracy(stage1_oof, la
       f"original A {accuracy(members['A'][0], labels):.4f}; saved {STAGE1_PROBABILITIES.name}")
 
 
-# %% [markdown]
-# ## Stage 2: pseudo-labels
-#
-# The same clips as in tries 26 and 27: test clips on which submission 24's ensemble is at least 85% sure, as many *mask* as *no mask* (the most confident ones); 1088 expected. E is not part of that ensemble, so it learns from the other members, not from itself.
+# Stage 2 pseudo-labels: the clips of tries 26 and 27 (submission 24's ensemble at least 85%
+# sure, balanced); E is not in that ensemble, so it learns from the other members
 
 
-# %%
 # ------------------------------------------------------------
 # confident, balanced test clips from submission 24's ensemble
 # ------------------------------------------------------------
@@ -584,18 +475,13 @@ print(f"pseudo-labelled clips: {count} mask + {count} no mask = {len(pseudo_indi
       f"ensemble is right on {np.mean((source_oof[sure] >= 0.5) == labels[sure]):.2%} of those it is this sure about")
 
 
-# %% [markdown]
-# ## Stage 2: DANN fine-tuning
-#
-# As in tries 25 and 26. A small **domain head** learns to tell labelled from test recordings from E's 128-number embedding; the **gradient reversal** layer turns its gradient around, so E learns features in which the two can't be told apart. Every step: 64 labelled or pseudo-labelled clips (mixup + augmentation, mask loss), then 16 labelled + 16 test clips (augmentation, domain loss), two backward passes, one optimiser step. λ rises from 0 to 0.5, 30 epochs at the SWA learning rate, epochs 16–30 averaged.
-#
-# The **domain gap** is measured before and after with a fresh logistic regression on the frozen embeddings (held-out labelled clips vs test clips, AUC on halves it didn't fit; 0.5 = indistinguishable).
+# Stage 2 DANN fine-tuning, as in tries 25 and 26, on E's 128-number embedding
 
 
-# %%
 # ------------------------------------------------------------
 # stage 2: DANN building blocks, one fold
 # ------------------------------------------------------------
+# domain-adversarial training (DANN, Ganin & Lempitsky 2015)
 class GradientReversal(torch.autograd.Function):
     @staticmethod
     def forward(context, inputs, strength):
@@ -604,9 +490,11 @@ class GradientReversal(torch.autograd.Function):
 
     @staticmethod
     def backward(context, gradient):
+        # reversed and scaled; no gradient for the strength itself
         return -context.strength * gradient, None
 
 
+# a small network from the embedding to one logit: P(test clip)
 class DomainHead(nn.Module):
     def __init__(self, inputs=128, hidden=256):
         super().__init__()
@@ -617,15 +505,18 @@ class DomainHead(nn.Module):
         return self.layers(embedding).squeeze(1)
 
 
+# lambda(p) = LAMBDA_MAX (2 / (1 + exp(-10 p)) - 1), p = training progress in [0, 1]: it starts
+# at 0 so the new domain head first learns to separate the sets, then rises
 def lambda_at(progress):
-    """DANN schedule: 0 at the start, LAMBDA_MAX at the end, steepest early."""
+    # DANN schedule: 0 at the start, LAMBDA_MAX at the end, steepest early
     return LAMBDA_MAX * (2.0 / (1.0 + np.exp(-LAMBDA_GAMMA * progress)) - 1.0)
 
 
 def auc(scores, positive):
-    """Area under the ROC curve (Mann-Whitney), positive = boolean array."""
+    # area under the ROC curve (Mann-Whitney), positive = boolean array
     ranks = np.argsort(np.argsort(scores)) + 1
     n_positive, n_negative = positive.sum(), (~positive).sum()
+    # Mann-Whitney U / (n+ n-)
     return float((ranks[positive].sum() - n_positive * (n_positive + 1) / 2) / (n_positive * n_negative))
 
 
@@ -636,11 +527,13 @@ def embeddings(model, indices, mean, std):
                           for batch in index_batches(indices, shuffle=False)])
 
 
+# the domain gap: a fresh logistic regression on the frozen embeddings, fitted on half of the
+# held-out training clips and half of the test clips, scored (AUC) on the other halves
 def domain_gap(model, fold_indices, mean, std):
-    """AUC of a fresh logistic regression telling held-out labelled from test embeddings."""
+    # AUC of a fresh logistic regression telling held-out labelled from test embeddings
     source = embeddings(model, fold_indices, mean, std)
     target = embeddings(model, np.arange(LABELLED, len(features)), mean, std)
-    generator = torch.Generator().manual_seed(SEED)
+    generator = torch.Generator()
     source = source[torch.randperm(len(source), generator=generator)]
     target = target[torch.randperm(len(target), generator=generator)]
     half_s, half_t = len(source) // 2, len(target) // 2
@@ -652,6 +545,7 @@ def domain_gap(model, fold_indices, mean, std):
     fit_x, score_x = (fit_x - center) / scale, (score_x - center) / scale
     probe = nn.Linear(fit_x.shape[1], 1)
     optimizer = torch.optim.Adam(probe.parameters(), lr=1e-2, weight_decay=1e-3)
+    # both sets count equally
     loss_function = nn.BCEWithLogitsLoss(pos_weight=torch.tensor(half_s / half_t))
     for _ in range(PROBE_STEPS):
         optimizer.zero_grad()
@@ -673,8 +567,6 @@ def finetune_stage2(fold_number, fold_indices, base):
     if saved is not None:
         print(f"stage 2, fold {fold_number}: already trained, loaded from {path.name}")
         return saved
-
-    torch.manual_seed(SEED + fold_number)
     labelled_indices = np.setdiff1d(np.arange(LABELLED), fold_indices)          # domain 0
     training_indices = np.concatenate((labelled_indices, LABELLED + pseudo_indices))   # mask loss
     targets_by_index = torch.full((len(features),), float("nan"))
@@ -742,11 +634,7 @@ def finetune_stage2(fold_number, fold_indices, base):
     return result
 
 
-# %% [markdown]
-# ## Stage 2: all folds
 
-
-# %%
 # ------------------------------------------------------------
 # stage 2, folds 1-5
 # ------------------------------------------------------------
@@ -769,15 +657,10 @@ np.savez(STAGE2_PROBABILITIES, names=np.asarray(test_names), labels=labels, out_
 print(f"saved {STAGE2_PROBABILITIES.name}")
 
 
-# %% [markdown]
-# ## Results: how good is E, and how different?
-#
-# * **Out of fold** (9000 labelled clips, TTA): alone, E should be at least near A (0.863).
-# * **Error correlation** with each member of the base ensemble: 0 = unrelated mistakes, 1 = the same mistakes. Within the old pairs it is 0.45 (A–B) and 0.56 (C–D), across them about 0.2. Low is what makes E useful.
-# * If stage 2 raises these correlations a lot, the pseudo-labels have made E a copy of the ensemble, and `E_VERSION = "labelled"` is worth considering.
+# E's out-of-fold scores after each stage, and its error correlation with each base member (0 =
+# unrelated mistakes); low is what makes E useful
 
 
-# %%
 # ------------------------------------------------------------
 # E after stage 1 and stage 2; error correlation with the other members
 # ------------------------------------------------------------
@@ -796,11 +679,7 @@ gaps = np.array([(result["gap_before"], result["gap_after"]) for result in stage
 print(f"domain gap (probe AUC, 0.5 = none): {gaps[:, 0].mean():.3f} after stage 1 -> {gaps[:, 1].mean():.3f} after stage 2")
 
 
-# %% [markdown]
-# ## Training curves and domain gap
 
-
-# %%
 # ------------------------------------------------------------
 # figure: held-out accuracy in both stages, domain gap
 # ------------------------------------------------------------
@@ -833,18 +712,10 @@ for axis in axes:
     for side in ("top", "right"):
         axis.spines[side].set_visible(False)
 figure.savefig(TRAINING_PLOT, dpi=150)
-plt.show()
+plt.close("all")
+# submission27.csv = the four members of BASE_ENSEMBLE + E (E_VERSION), 1/5 each, with AdaBN
 
 
-# %% [markdown]
-# ## The 5-member ensemble and the submission
-#
-# `submission27.csv` = the four members of `BASE_ENSEMBLE` + E (`E_VERSION`), 1/5 each, all with AdaBN. Printed for both versions of E: the ensemble's out-of-fold accuracy with and without it, how many labelled clips it fixes and breaks, and how many test labels change against the base submission.
-#
-# The out-of-fold gain is an optimistic guide: the folds share speakers with the training data, the test set doesn't. To use the other version of E or another base ensemble, change the setting here and run only this cell.
-
-
-# %%
 # ------------------------------------------------------------
 # base ensemble + E, submission27.csv
 # ------------------------------------------------------------

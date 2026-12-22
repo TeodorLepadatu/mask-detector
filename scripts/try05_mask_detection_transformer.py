@@ -1,56 +1,9 @@
-# Converted from mask_detection_transformer.ipynb (try 5).
-# Writes submission5.csv.
-#
-# Every "# %%" line starts one notebook cell, in the notebook's order; "# %% [markdown]"
-# cells hold the notebook's markdown text as comments. The code of every cell is the
-# notebook's code, unchanged. The only addition is the block right below.
-#
-# Run it from the repository root, or from any folder inside it (the code finds the
-# root by looking for train.txt):
-#     python scripts/try05_mask_detection_transformer.py
-# It also runs cell by cell in VS Code's Interactive Window.
-
-# --- script-only addition (not in the notebook) -------------------------------------
-# Outside Jupyter, draw figures off-screen: plt.show() then doesn't open a window and
-# block the run. The notebook's own savefig calls still save every figure to disk.
-import sys
-import warnings
+# try 5: a CNN + transformer, trained on the folds of try 4 and averaged with try 4's CNN
+# run: python scripts/try05_mask_detection_transformer.py
 
 import matplotlib
 
-if "ipykernel" not in sys.modules:
-    matplotlib.use("Agg")
-    warnings.filterwarnings("ignore", message=".*non-interactive.*cannot be shown")
-# -------------------------------------------------------------------------------------
-
-
-# %% [markdown]
-# # Surgical mask detection: try 5, CNN + transformer ensembled with try 4
-#
-# | try | method | public test |
-# |---|---|---|
-# | 1 | 5-fold CNN ensemble | 0.757 |
-# | 2 | single CNN, 300 + 100 epochs | 0.730 |
-# | 3 | 5-fold + SpecAugment + weight decay 1e-3 | 0.744 |
-# | 4 | 5-fold, 128 mels, speaker/channel augmentation, TTA | similar to try 1 |
-#
-# Tuning the same CNN has stopped moving the test score. An ensemble only helps when its members make *different* mistakes, so try 5 adds a model that looks at the clip differently and averages it with try 4.
-#
-# ### The new model
-# 1. **CNN front-end**: the same residual blocks as try 4, but the last block halves only the frequency axis. That leaves **25 time steps of 40 ms** each, summarised over 4 frequency bands.
-# 2. **Transformer encoder** (2 layers, 4 heads, width 128): each time step can compare itself with every other step in the clip. The CNN only sees local patterns and averages them; the transformer can relate, say, a vowel at the start to one at the end.
-# 3. **Attention pooling**: a learned weight per time step replaces the flatten layer. The model can focus on voiced frames, where the mask's muffling is audible, and ignore silence. It also drops the ~390K-parameter flatten head.
-#
-# The model is small (about 0.6M parameters), because a transformer trained from scratch on 9000 one-second clips overfits quickly. It uses a 5-epoch learning-rate warmup, gradient clipping, and AdamW weight decay 0.01 (excluding biases, norms, and the position embedding), the usual recipe for training transformers stably.
-#
-# ### Ensembling
-# * The transformer is trained on **exactly the same 5 folds** as try 4, with the same features and augmentation. Try 4's saved fold models are reloaded, so both models have out-of-fold predictions for all 9000 clips, made by models that never trained on those clips.
-# * Those predictions show how often the two models disagree, and which averaging weight works best. They measure seen speakers only, so they are a guide to the weight, not an estimate of the test score.
-# * `submission5.csv` = weighted average of the two models' TTA probabilities, threshold 0.5.
-
-
-# %%
-"""Train a CNN + transformer on mel-spectrograms and ensemble it with the try 4 CNN."""
+matplotlib.use("Agg")     # figures are saved to files, never shown in a window
 
 import copy
 import csv
@@ -66,15 +19,11 @@ from torch.nn import functional as F
 from torch.utils.data import DataLoader, TensorDataset
 
 
-# %% [markdown]
-# ## Settings and paths
 
-
-# %%
 # ------------------------------------------------------------
 # paths and training settings
 # ------------------------------------------------------------
-# In notebooks, __file__ is unavailable. Locate the workspace by its manifests.
+# the repository root is the first folder (here or above) that holds train.txt
 ROOT_DIR = Path.cwd().resolve()
 if not (ROOT_DIR / "train.txt").exists():
     for parent in (ROOT_DIR, *ROOT_DIR.parents):
@@ -88,9 +37,9 @@ TRAIN_DIR = ROOT_DIR / "train" / "train"
 VALIDATION_DIR = ROOT_DIR / "validation" / "validation"
 TEST_DIR = ROOT_DIR / "test" / "test"
 OUTPUT_DIR = ROOT_DIR / "mask_model_output"
-SUBMISSION_FILE = ROOT_DIR / "submission5.csv"
+SUBMISSION_FILE = ROOT_DIR / "submissions" / "submission5.csv"
 
-# try 4 outputs (must exist: run mask_detection_training.ipynb first)
+# try 4 outputs (must exist: run try04_mask_detection_training.py first)
 CNN_MODEL_FILES = [OUTPUT_DIR / f"fold_model_{k}.pt" for k in range(1, 6)]
 TRY4_PROBABILITIES = OUTPUT_DIR / "test_probabilities.npz"
 
@@ -102,14 +51,14 @@ ENSEMBLE_PROBABILITIES = OUTPUT_DIR / "ensemble_probabilities.npz"
 
 # transformer's share of the averaged probability: "auto" picks the weight with
 # the lowest out-of-fold log loss; a number from 0 to 1 fixes it
-ENSEMBLE_WEIGHT = "auto"
+ENSEMBLE_WEIGHT = "auto"  # transformer weight in the average; "auto" = lowest out-of-fold log loss
 
 # features (identical to try 4, so the try 4 models can be reused)
-SAMPLE_RATE = 16_000
+SAMPLE_RATE = 16_000  # every clip is 1 s of 16 kHz audio
 FFT_SIZE = 1024
 HOP_SIZE = 160               # 10 ms -> 101 frames per 1 s clip
 MEL_BINS = 128
-FRAMES = 1 + SAMPLE_RATE // HOP_SIZE
+FRAMES = 1 + SAMPLE_RATE // HOP_SIZE  # 101 frames per clip
 
 # model
 ACTIVATION = "leaky_relu"    # CNN blocks; must match try 4's checkpoints
@@ -131,9 +80,7 @@ WARMUP_EPOCHS = 5
 WEIGHT_DECAY = 1e-2          # AdamW, weight matrices only
 GRAD_CLIP = 1.0
 LOG_EVERY = 5
-SEED = 42
-
-# augmentation (training only, same as try 4)
+SEED = 42                    # fixes the split into folds (the same in every script); nothing else is seeded
 SPEED_RANGE = (0.85, 1.15)
 MAX_SHIFT = 8
 WARP_RANGE = (0.90, 1.10)
@@ -158,65 +105,44 @@ DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 print(DEVICE)
 
 
-# %% [markdown]
-# ## Audio preparation and mel features
 
-
-# %%
 # ------------------------------------------------------------
 # read manifests and convert audio into mel-spectrograms
 # ------------------------------------------------------------
 def read_manifest(path, has_labels):
-    names = []
-    labels = []
-
+    # file names (and their 0/1 labels) from a manifest: train.txt lines are "name.wav,label",
+    # test.txt lines are just "name.wav"
+    names, labels = [], []
     with path.open("r", newline="", encoding="utf-8-sig") as file:
         for row in csv.reader(file):
             if not row:
-                continue
-
-            name = row[0].strip()
+                continue                      # blank line at the end of the file
+            names.append(row[0].strip())
             if has_labels:
-                try:
-                    label = int(row[1])
-                except (IndexError, ValueError):
-                    if name.lower() in ("name", "filename"):
-                        continue
-                    raise ValueError(f"Invalid label row in {path}: {row}") from None
-
-                if label not in (0, 1):
-                    raise ValueError(f"Expected label 0 or 1, got {label}")
-                labels.append(label)
-
-            names.append(name)
-
-    if not names:
-        raise ValueError(f"No files listed in {path}")
+                labels.append(int(row[1]))
     return names, np.asarray(labels, dtype=np.int64) if has_labels else None
 
 
 def load_audio(path):
     with wave.open(str(path), "rb") as wav_file:
         channels = wav_file.getnchannels()
-        sample_width = wav_file.getsampwidth()
         sample_rate = wav_file.getframerate()
+        # 16-bit PCM samples, scaled to [-1, 1)
         audio = np.frombuffer(
             wav_file.readframes(wav_file.getnframes()), dtype="<i2"
         ).astype(np.float32) / 32768.0
-
-    if sample_width != 2:
-        raise ValueError(f"Expected 16-bit PCM audio: {path}")
-    if audio.size == 0:
-        raise ValueError(f"Audio file is empty: {path}")
+    # stereo is averaged to mono
     if channels > 1:
         audio = audio.reshape(-1, channels).mean(axis=1)
 
+    # other sample rates are resampled by linear interpolation
     if sample_rate != SAMPLE_RATE:
         old_times = np.arange(audio.size) / sample_rate
         new_size = round(audio.size * SAMPLE_RATE / sample_rate)
         new_times = np.arange(new_size) / SAMPLE_RATE
         audio = np.interp(new_times, old_times, audio).astype(np.float32)
 
+    # cut or zero-pad to exactly one second, so every clip has the same size
     if audio.size > SAMPLE_RATE:
         audio = audio[:SAMPLE_RATE]
     elif audio.size < SAMPLE_RATE:
@@ -225,12 +151,15 @@ def load_audio(path):
 
 
 def make_mel_filterbank():
+    # mel scale: m = 2595 log10(1 + f / 700). The bands are equally spaced in mel, so they are
+    # narrow at low frequencies and wide at high ones, roughly like human hearing
     mel_max = 2595.0 * np.log10(1.0 + (SAMPLE_RATE / 2) / 700.0)
     mel_points = np.linspace(0.0, mel_max, MEL_BINS + 2)
     hz_points = 700.0 * (10.0 ** (mel_points / 2595.0) - 1.0)
     frequencies = np.linspace(0.0, SAMPLE_RATE / 2, FFT_SIZE // 2 + 1)
     filters = np.zeros((MEL_BINS, len(frequencies)), dtype=np.float32)
 
+    # each filter is a triangle that rises from one band edge to the centre and falls to the next
     for index in range(MEL_BINS):
         low, center, high = hz_points[index : index + 3]
         rising = (frequencies - low) / max(center - low, 1e-12)
@@ -241,12 +170,17 @@ def make_mel_filterbank():
 
 
 def make_spectrogram(audio, filters):
+    # pad by half a window so the first and last frames are centred on the clip's ends
     padding = FFT_SIZE // 2
     audio = np.pad(audio, (padding, padding), mode="reflect")
+    # overlapping windows of FFT_SIZE samples, one every HOP_SIZE samples
     frames = np.lib.stride_tricks.sliding_window_view(audio, FFT_SIZE)[::HOP_SIZE]
+    # Hann window against spectral leakage, then the FFT
     spectrum = np.fft.rfft(frames * np.hanning(FFT_SIZE), axis=1)
     power = spectrum.real**2 + spectrum.imag**2
-    mel_power = power @ filters.T
+    mel_power = power @ filters.T  # power summed inside each mel band
+    # log compresses the huge range of power values; the floor avoids log(0).
+    # Shape (1, mel bins, frames): one input channel for the CNN
     return np.log(np.maximum(mel_power, 1e-10)).T[np.newaxis].astype(np.float32)
 
 
@@ -260,16 +194,15 @@ def load_spectrograms(directory, names, filters):
     return np.stack(spectrograms)
 
 
-# %% [markdown]
-# ## Stratified cross-validation folds
-#
-# Same function and seed as try 4, so the folds are identical; this is checked when the try 4 models are loaded.
+# the same function and seed as try 4, so the folds are identical (checked when the try 4
+# models are loaded)
 
 
-# %%
 # ------------------------------------------------------------
 # split the labelled data into balanced folds
 # ------------------------------------------------------------
+# stratified folds: masked and unmasked clips are dealt out separately, so every fold has the same
+# class balance
 def make_folds(labels):
     rng = np.random.default_rng(SEED)
     folds = [[] for _ in range(FOLDS)]
@@ -283,24 +216,22 @@ def make_folds(labels):
     return [np.asarray(sorted(fold), dtype=np.int64) for fold in folds]
 
 
-# %% [markdown]
-# ## Residual CNN (try 4)
-#
-# Unchanged, except that `ResidualBlock` now takes a pooling size (default 2, as before). Needed to reload try 4's fold models.
+# the CNN of try 4; ResidualBlock now takes a pooling size (default 2, as before)
 
 
-# %%
 # ------------------------------------------------------------
 # residual CNN for classifying a spectrogram
 # ------------------------------------------------------------
+# the activation used everywhere in the CNN; leaky ReLU keeps a small slope (0.01) for
+# negative inputs, so no unit can get stuck at zero
 def make_activation():
     if ACTIVATION == "relu":
         return nn.ReLU(inplace=True)
-    if ACTIVATION == "leaky_relu":
-        return nn.LeakyReLU(0.01, inplace=True)
-    raise ValueError(f"unknown ACTIVATION {ACTIVATION!r}")
+    return nn.LeakyReLU(0.01, inplace=True)                  # "leaky_relu"
 
 
+# Two 3x3 convolutions plus a shortcut (y = F(x) + x), then 2x2 max pooling that halves
+# both the frequency and the time axis. The shortcut makes deeper networks easier to train.
 class ResidualBlock(nn.Module):
     def __init__(self, input_channels, output_channels, pool=2):
         super().__init__()
@@ -315,6 +246,7 @@ class ResidualBlock(nn.Module):
         if input_channels == output_channels:
             self.skip = nn.Identity()
         else:
+            # a 1x1 convolution matches the channel count when it changes
             self.skip = nn.Sequential(
                 nn.Conv2d(input_channels, output_channels, 1, bias=False),
                 nn.BatchNorm2d(output_channels),
@@ -349,37 +281,24 @@ class MaskCNN(nn.Module):
         return self.classifier(self.features(inputs)).squeeze(1)
 
 
-# %% [markdown]
-# ## CNN + transformer
-#
-# Shapes for one clip (128 mel bins × 101 frames):
-#
-# | stage | output |
-# |---|---|
-# | ResidualBlock 1 → 32 channels, pool 2×2 | 32 × 64 × 50 |
-# | ResidualBlock 32 → 64, pool 2×2 | 64 × 32 × 25 |
-# | ResidualBlock 64 → 128, pool 2×1 (frequency only) | 128 × 16 × 25 |
-# | average into 4 frequency bands | 128 × 4 × 25 |
-# | one token per time step, linear 512 → 128, + learned position embedding | 25 × 128 |
-# | 2 transformer encoder layers (pre-norm, GELU) | 25 × 128 |
-# | attention pooling: softmax weight per step, weighted average | 128 |
-# | dropout 0.3, linear → 1 logit | 1 |
+# the CNN + transformer, shapes for one clip (128 mel bins x 101 frames)
 
 
-# %%
 # ------------------------------------------------------------
 # CNN front-end + transformer encoder + attention pooling
 # ------------------------------------------------------------
+# attention pooling: a small network scores every time step, softmax turns the scores into weights
+# that sum to 1, and the output is the weighted average of the steps
 class AttentionPooling(nn.Module):
-    """Weighted average over time steps, with a learned weight per step."""
+    # weighted average over time steps, with a learned weight per step
 
     def __init__(self, dim):
         super().__init__()
         self.score = nn.Sequential(nn.Linear(dim, dim // 2), nn.Tanh(), nn.Linear(dim // 2, 1))
 
     def forward(self, tokens):                                   # (batch, steps, dim)
-        weights = torch.softmax(self.score(tokens).squeeze(-1), dim=1)
-        return torch.einsum("bt,btd->bd", weights, tokens), weights
+        weights = torch.softmax(self.score(tokens).squeeze(-1), dim=1)  # one weight per time step
+        return torch.einsum("bt,btd->bd", weights, tokens), weights  # weighted average over time
 
 
 class MaskTransformer(nn.Module):
@@ -396,9 +315,13 @@ class MaskTransformer(nn.Module):
             _, channels, bands, steps = self.frontend(torch.zeros(1, 1, MEL_BINS, FRAMES)).shape
         self.frontend.train()
 
+        # each time step (all channels of its 4 bands) becomes one token of width MODEL_DIM
         self.project = nn.Linear(channels * bands, MODEL_DIM)
+        # learned position embedding: tells the transformer where each step is
         self.position = nn.Parameter(torch.zeros(1, steps, MODEL_DIM))
         nn.init.trunc_normal_(self.position, std=0.02)
+        # self-attention lets every time step compare itself with every other step of the clip;
+        # pre-norm (norm_first) layers train more stably
         layer = nn.TransformerEncoderLayer(
             MODEL_DIM, ATTENTION_HEADS, FEEDFORWARD_DIM, TRANSFORMER_DROPOUT,
             activation="gelu", batch_first=True, norm_first=True,
@@ -426,30 +349,29 @@ print(f"MaskTransformer: {count_parameters(MaskTransformer()):,} parameters "
       f"(try 4 CNN: {count_parameters(MaskCNN()):,})")
 
 
-# %% [markdown]
-# ## Augmentation
-#
-# Identical to try 4: random tilt/EQ, time stretch/shift + frequency warp, and SpecAugment. The examples are plotted in the try 4 notebook (`augmentation_examples.png`).
+# the augmentation of try 4: random tilt/EQ, time stretch/shift + frequency warp, SpecAugment
 
 
-# %%
 # ------------------------------------------------------------
 # augmentation helpers
 # ------------------------------------------------------------
 def random_eq(batch_size, mel_bins, device):
-    """Random spectral tilt + smooth EQ curve, shape (batch, 1, mel_bins, 1), log units."""
+    # random spectral tilt + smooth EQ curve, shape (batch, 1, mel_bins, 1), log units
+    # position along the mel axis, from -0.5 (lowest band) to 0.5 (highest)
     position = torch.linspace(-0.5, 0.5, mel_bins, device=device).view(1, -1)
     tilt = torch.empty(batch_size, 1, device=device).uniform_(-TILT_RANGE, TILT_RANGE)
-    gain = tilt * position
+    gain = tilt * position  # a straight line: louder highs and quieter lows, or the reverse
+    # plus 3 cosines of growing frequency and shrinking amplitude: a smooth random EQ curve
     for k in (1, 2, 3):
         amplitude = torch.empty(batch_size, 1, device=device).uniform_(-EQ_AMPLITUDE, EQ_AMPLITUDE) / k
         phase = torch.rand(batch_size, 1, device=device) * 2 * np.pi
         gain = gain + amplitude * torch.cos(np.pi * k * (position + 0.5) + phase)
+    # added to the log power, i.e. a gain in every band
     return gain.view(batch_size, 1, mel_bins, 1)
 
 
 def warp_spectrograms(spectrograms, speed=None, shift=None, freq_scale=None):
-    """Time stretch + time shift + frequency warp in a single grid_sample."""
+    # time stretch + time shift + frequency warp in a single grid_sample
     batch_size, _, mel_bins, frames = spectrograms.shape
     device = spectrograms.device
 
@@ -479,7 +401,7 @@ def warp_spectrograms(spectrograms, speed=None, shift=None, freq_scale=None):
 
 
 def spec_augment(spectrograms):
-    """SpecAugment: mask random mel bands and time spans, independently per clip."""
+    # SpecAugment: mask random mel bands and time spans, independently per clip
     batch_size, _, mel_bins, frames = spectrograms.shape
     device = spectrograms.device
     keep = torch.ones_like(spectrograms, dtype=torch.bool)
@@ -499,29 +421,25 @@ def spec_augment(spectrograms):
 
 
 def augment_batch(raw, mean, std):
-    """Full training augmentation: raw log-mel batch (on DEVICE) -> model input."""
+    # full training augmentation: raw log-mel batch (on DEVICE) -> model input
+    # (the EQ is added in log power before normalization; warps and masks after it)
     raw = raw + random_eq(raw.shape[0], raw.shape[2], raw.device)
     return spec_augment(warp_spectrograms((raw - mean) / std))
 
 
-# %% [markdown]
-# ## Plots
 
-
-# %%
 # ------------------------------------------------------------
 # plotting helpers
 # ------------------------------------------------------------
 def plot_augmentation_examples(features, labels, mean, std, file_path):
-    """Two clips per class: the original next to each augmentation."""
-    generator = np.random.default_rng(SEED)
+    # two clips per class: the original next to each augmentation
+    generator = np.random.default_rng()
     rows = []
     for label in (0, 1):
         candidates = np.flatnonzero(labels.numpy() == label)
         rows.extend((int(index), label) for index in generator.choice(candidates, 2, replace=False))
 
     mean, std = mean.cpu(), std.cpu()
-    torch.manual_seed(SEED)
     fixed_eq = random_eq(1, MEL_BINS, "cpu")
     norm = lambda raw: (raw - mean) / std
     settings = [
@@ -557,12 +475,9 @@ def plot_augmentation_examples(features, labels, mean, std, file_path):
     figure.colorbar(plot, ax=axes, label="normalized log-mel power", shrink=0.6)
     figure.suptitle("Training augmentation", fontsize=13)
     figure.savefig(file_path, dpi=130)
-    plt.show()
-
-
+    plt.close("all")
 def plot_eq_curves(file_path, count=12):
-    """Random tilt/EQ gain curves, in dB, as applied to the spectrogram."""
-    torch.manual_seed(SEED)
+    # random tilt/EQ gain curves, in dB, as applied to the spectrogram
     gains_db = random_eq(count, MEL_BINS, "cpu")[:, 0, :, 0].numpy() * 10 / np.log(10)
     figure, axis = plt.subplots(figsize=(8, 4), constrained_layout=True)
     for curve in gains_db:
@@ -575,11 +490,9 @@ def plot_eq_curves(file_path, count=12):
     for side in ("top", "right"):
         axis.spines[side].set_visible(False)
     figure.savefig(file_path, dpi=150)
-    plt.show()
-
-
+    plt.close("all")
 def plot_histories(histories, series, title, file_path, marker_epoch=None, marker_label=None):
-    """Loss and accuracy side by side: thin line per run, bold line for the mean."""
+    # loss and accuracy side by side: thin line per run, bold line for the mean
     max_epochs = max(len(history["train_loss"]) for history in histories)
     epochs = np.arange(1, max_epochs + 1)
     figure, axes = plt.subplots(1, 2, figsize=(14, 5), constrained_layout=True)
@@ -609,12 +522,10 @@ def plot_histories(histories, series, title, file_path, marker_epoch=None, marke
     axes[0].legend(frameon=False)
     figure.suptitle(title, fontsize=13)
     figure.savefig(file_path, dpi=150)
-    plt.show()
-
-
+    plt.close("all")
 def plot_attention(model, features, labels, indices, mean, std, file_path):
-    """Held-out clips with the attention weight the model gives each time step."""
-    generator = np.random.default_rng(SEED)
+    # held-out clips with the attention weight the model gives each time step
+    generator = np.random.default_rng()
     fold_labels = labels[indices].numpy()
     chosen = [int(index) for label in (0, 1)
               for index in generator.choice(indices[fold_labels == label], 2, replace=False)]
@@ -627,7 +538,7 @@ def plot_attention(model, features, labels, indices, mean, std, file_path):
     weights = weights.cpu().numpy()
     images = batch.cpu().numpy()
     frames, steps = images.shape[-1], weights.shape[1]
-    centers = (np.arange(steps) + 0.5) * frames / steps
+    centers = (np.arange(steps) + 0.5) * frames / steps  # centre frame of each of the 25 time steps
 
     figure, axes = plt.subplots(
         2, len(chosen), figsize=(18, 6), sharex=True, constrained_layout=True,
@@ -651,11 +562,9 @@ def plot_attention(model, features, labels, indices, mean, std, file_path):
     figure.suptitle("Attention pooling on held-out clips (dotted line = equal weight for every step)",
                     fontsize=13)
     figure.savefig(file_path, dpi=130)
-    plt.show()
-
-
+    plt.close("all")
 def plot_model_agreement(cnn, transformer, labels, file_path):
-    """Out-of-fold probabilities of the two models against each other, by true label."""
+    # out-of-fold probabilities of the two models against each other, by true label
     labels = labels.numpy()
     figure, axis = plt.subplots(figsize=(6.5, 6), constrained_layout=True)
     for label, name, color in ((0, "no mask", TRAIN_COLOR), (1, "mask", VALIDATION_COLOR)):
@@ -673,20 +582,10 @@ def plot_model_agreement(cnn, transformer, labels, file_path):
     for side in ("top", "right"):
         axis.spines[side].set_visible(False)
     figure.savefig(file_path, dpi=150)
-    plt.show()
+    plt.close("all")
+# training as in try 4, with gradient clipping and a learning-rate warmup for the transformer
 
 
-# %% [markdown]
-# ## Training, evaluation, and inference
-#
-# Same as try 4, with two changes for the transformer:
-# * gradients are clipped to norm 1.0;
-# * `make_optimizer` warms the learning rate up linearly over 5 epochs, then follows a cosine decay. Weight decay applies to weight matrices only.
-#
-# `adapt_batchnorm` (AdaBN) still works: it re-estimates the CNN front-end's BatchNorm statistics. The transformer uses LayerNorm, which normalizes each clip by itself and needs no adapting.
-
-
-# %%
 # ------------------------------------------------------------
 # training, evaluation, and inference
 # ------------------------------------------------------------
@@ -704,6 +603,7 @@ def train_epoch(model, loader, optimizer, loss_function, mean, std):
         logits = model(spectrograms)
         loss = loss_function(logits, labels)
         loss.backward()
+        # limits the size of the gradient, against unstable steps
         nn.utils.clip_grad_norm_(model.parameters(), GRAD_CLIP)
         optimizer.step()
 
@@ -730,13 +630,14 @@ def evaluate(model, loader, loss_function, mean, std):
             total_loss += loss_function(logits, labels).item() * labels.size(0)
             correct += ((logits >= 0) == labels.bool()).sum().item()
             total += labels.size(0)
+            # sigmoid turns the logit into the probability of a mask
             probabilities.extend(torch.sigmoid(logits).cpu().numpy())
 
     return total_loss / total, correct / total, np.asarray(probabilities)
 
 
 def predict(model, spectrograms, mean, std, view=None):
-    """Probabilities for one view; view = (speed, shift, freq_scale) or None."""
+    # probabilities for one view; view = (speed, shift, freq_scale) or None
     model.eval()
     loader = DataLoader(TensorDataset(spectrograms), batch_size=BATCH_SIZE, shuffle=False)
     predictions = []
@@ -752,15 +653,18 @@ def predict(model, spectrograms, mean, std, view=None):
 
 
 def predict_tta(model, spectrograms, mean, std):
+    # test-time augmentation: the average over shifted, stretched and warped copies
     return np.mean([predict(model, spectrograms, mean, std, view) for view in TTA_VIEWS], axis=0)
 
 
 def adapt_batchnorm(model, spectrograms, mean, std):
-    """AdaBN: copy of the model with BatchNorm statistics re-estimated on these clips."""
+    # AdaBN: copy of the model with BatchNorm statistics re-estimated on these clips
     adapted = copy.deepcopy(model)
     adapted.eval()
     for module in adapted.modules():
         if isinstance(module, nn.BatchNorm2d):
+            # forget the training statistics and recompute them from these clips (no labels used);
+            # the learned weights stay the same
             module.reset_running_stats()
             module.momentum = None          # cumulative average over all batches
             module.train()
@@ -778,6 +682,8 @@ def normalization_stats(features):
     return mean, std
 
 
+# Binary cross-entropy on the logit. pos_weight = (unmasked clips) / (masked clips) gives
+# both classes the same total weight, so a small class imbalance doesn't bias the model.
 def make_loss_function(labels):
     class_counts = torch.bincount(labels.long(), minlength=2).float()
     positive_weight = (class_counts[0] / class_counts[1]).to(DEVICE)
@@ -785,9 +691,10 @@ def make_loss_function(labels):
 
 
 def make_optimizer(model, epochs):
-    """AdamW (no decay on biases, norms, position embedding); linear warmup, then cosine."""
+    # AdamW (no decay on biases, norms, position embedding); linear warmup, then cosine
     decay, no_decay = [], []
     for name, parameter in model.named_parameters():
+        # biases, norm weights and the position embedding are not decayed
         (no_decay if parameter.ndim <= 1 or name == "position" else decay).append(parameter)
     optimizer = torch.optim.AdamW(
         [{"params": decay, "weight_decay": WEIGHT_DECAY},
@@ -796,6 +703,7 @@ def make_optimizer(model, epochs):
     )
     floor = MIN_LEARNING_RATE / LEARNING_RATE
 
+    # learning-rate factor: linear warmup over WARMUP_EPOCHS, then a cosine down to the floor
     def schedule(epoch):
         if epoch < WARMUP_EPOCHS:
             return (epoch + 1) / WARMUP_EPOCHS
@@ -811,20 +719,17 @@ def new_history():
     )}
 
 
+# fraction of clips whose thresholded probability equals the label
 def accuracy(probabilities, labels, threshold=0.5):
     return float(np.mean((probabilities >= threshold) == labels.numpy()))
 
 
-# %% [markdown]
-# ## Load audio
+# ===== end of definitions: everything below loads the data and trains =====
 
 
-# %%
 # ------------------------------------------------------------
 # load every split once (same features as try 4)
 # ------------------------------------------------------------
-torch.manual_seed(SEED)
-np.random.seed(SEED)
 OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 
 train_names, train_labels = read_manifest(TRAIN_LABELS, has_labels=True)
@@ -832,7 +737,6 @@ validation_names, validation_labels = read_manifest(VALIDATION_LABELS, has_label
 test_names, _ = read_manifest(TEST_NAMES, has_labels=False)
 
 filters = make_mel_filterbank()
-assert (filters.sum(axis=1) > 0).all(), "empty mel filter: raise FFT_SIZE or lower MEL_BINS"
 
 
 def load_split(directory, names):
@@ -852,13 +756,10 @@ print(f"train {tuple(train_features.shape)}, validation {tuple(validation_featur
       f"test {tuple(test_features.shape)}")
 
 
-# %% [markdown]
-# ## Reload try 4's CNN fold models
-#
-# Each try 4 fold model predicts, with TTA, the 1800 clips it was held out from, and the test set. The cell checks that the folds match and that the test predictions reproduce try 4's saved probabilities.
+# Each try 4 fold model predicts (with TTA) the 1800 clips it was held out from, and the test
+# set. The folds must match, and the test predictions must reproduce try 4's saved ones.
 
 
-# %%
 # ------------------------------------------------------------
 # try 4 CNN: out-of-fold and test predictions (TTA)
 # ------------------------------------------------------------
@@ -876,6 +777,7 @@ for fold_number, (fold_indices, path) in enumerate(zip(folds, CNN_MODEL_FILES), 
     cnn = MaskCNN().to(DEVICE)
     cnn.load_state_dict(checkpoint["model_state"])
     mean, std = checkpoint["mean"].to(DEVICE), checkpoint["std"].to(DEVICE)
+    # each clip predicted by the try 4 model that never saw it
     cnn_out_of_fold[fold_indices] = predict_tta(cnn, all_features[fold_indices], mean, std)
     cnn_test_folds.append(predict_tta(cnn, test_features, mean, std))
     print(f"fold {fold_number}: held-out accuracy (TTA) "
@@ -891,13 +793,9 @@ print(f"largest difference from try 4's saved test probabilities: "
 del cnn
 
 
-# %% [markdown]
-# ## 5-fold cross-validation of the CNN + transformer
-#
-# Same loop as try 4: each fold trains on 7200 clips and keeps the weights with the lowest loss on the other 1800 (patience 20). The best weights then predict their held-out clips and the test set with TTA. Fold models are saved as `transformer_fold_model_{k}.pt`; try 4's files are not touched.
+# 5-fold cross-validation of the CNN + transformer, the same loop as in try 4
 
 
-# %%
 # ------------------------------------------------------------
 # 5-fold CV of the transformer on the same folds
 # ------------------------------------------------------------
@@ -910,7 +808,6 @@ start = time.time()
 print(f"{FOLDS}-fold CV on {len(all_labels)} clips")
 
 for fold_number, fold_indices in enumerate(folds, start=1):
-    torch.manual_seed(SEED + fold_number)
     training_indices = np.setdiff1d(all_indices, fold_indices)
     fold_training_features = all_features[training_indices]
     fold_training_labels = all_labels[training_indices]
@@ -1003,37 +900,29 @@ plot_histories(
 )
 
 
-# %% [markdown]
-# ## What the attention pooling looks at
-#
-# Four clips held out from the last fold: the normalized spectrogram, and below it the weight each of the 25 time steps gets in the final average. If the model has learned something sensible, weight should go to voiced frames and away from silence. Weights near the dotted line mean the model averages the whole clip evenly, like the CNN does.
+# Plot four held-out clips with the weight each of the 25 time steps gets in the average.
+# Weight should go to voiced frames rather than silence.
 
 
-# %%
 plot_attention(model, all_features, all_labels, fold_indices, mean, std, ATTENTION_PLOT)
 
 
-# %% [markdown]
-# ## Ensemble and submission
-#
-# First, how different the two models' mistakes are, out-of-fold:
-# * **disagreement**: the share of clips where they predict different labels; the averaging can only change a label where the models disagree;
-# * **error correlation**: 1 would mean identical mistakes and nothing to gain.
-#
-# Then the table tries transformer weights from 0 (try 4 alone) to 1 (transformer alone). With `ENSEMBLE_WEIGHT = "auto"`, the weight with the lowest out-of-fold log loss is used; log loss is smoother than accuracy for picking a weight. These numbers come from seen speakers, so treat them as relative only. If the best weight is at 0 or 1, the ensemble isn't helping, and the scatter plot should show why.
+# how different are the two models' mistakes (out-of-fold)?
 
 
-# %%
 # ------------------------------------------------------------
 # compare the models, choose the weight, write submission5.csv
 # ------------------------------------------------------------
+# binary cross-entropy of probabilities: -mean(y log p + (1 - y) log(1 - p)); lower is better.
+# It rewards confident correct answers, so it picks ensemble weights better than accuracy
 def log_loss(probabilities, labels):
-    probabilities = np.clip(probabilities, 1e-6, 1 - 1e-6)
+    probabilities = np.clip(probabilities, 1e-6, 1 - 1e-6)  # avoid log(0)
     return float(-np.mean(labels * np.log(probabilities) + (1 - labels) * np.log(1 - probabilities)))
 
 
 labels = all_labels.numpy()
 transformer_test = {variant: np.mean(values, axis=0) for variant, values in test_predictions.items()}
+# an ensemble helps only when its members make different mistakes
 cnn_wrong = (cnn_out_of_fold >= 0.5) != labels
 transformer_wrong = (transformer_out_of_fold >= 0.5) != labels
 
@@ -1045,6 +934,7 @@ print(f"\nmodels disagree on {np.mean(cnn_wrong != transformer_wrong):.1%} of cl
 print(f"both wrong on {np.mean(cnn_wrong & transformer_wrong):.1%} of clips; "
       f"error correlation {np.corrcoef(cnn_wrong, transformer_wrong)[0, 1]:.2f}")
 
+# transformer weight w: p = (1 - w) p_cnn + w p_transformer
 weights = np.round(np.linspace(0.0, 1.0, 11), 1)
 losses = []
 print(f"\n{'weight':>6} | OOF accuracy | OOF log loss | test mask fraction")
@@ -1056,10 +946,11 @@ for weight in weights:
           f"{np.mean(test >= 0.5):18.3f}")
 
 if ENSEMBLE_WEIGHT == "auto":
+    # the weight with the lowest out-of-fold log loss
     weight = float(weights[int(np.argmin(losses))])
 else:
     weight = float(ENSEMBLE_WEIGHT)
-    assert 0.0 <= weight <= 1.0, "ENSEMBLE_WEIGHT must be 'auto' or between 0 and 1"
+# the submitted ensemble: a weighted average of the two models' TTA probabilities
 ensemble_test = (1 - weight) * cnn_test + weight * transformer_test["tta"]
 submission = (ensemble_test >= 0.5).astype(int)
 

@@ -1,15 +1,8 @@
-# Not converted from a notebook. Writes a submission from a subset of the ensemble members,
-# for checking what each member contributes (e.g. the pseudo-labelled SincNets on their own).
-#
-# Each member is used in its newest version: the pseudo-labelled retrain (tries 17-20) if its
-# *_pseudo_probabilities.npz exists, otherwise the original; --original forces the originals.
-# Predictions are the saved test probabilities with TTA + AdaBN, averaged with equal weights.
-# No training, runs in a second.
-#
-# Run it from the repository root, or from any folder inside it:
-#     python scripts/subset_submission.py D            ->  submission_D_newest.csv
-#     python scripts/subset_submission.py C D          ->  submission_CD_newest.csv
-#     python scripts/subset_submission.py C D --original
+# writes a submission from a subset of the ensemble members, for checking what each member
+# contributes (e.g. the pseudo-labelled SincNets on their own)
+# run: python scripts/subset_submission.py D            ->  submission_D_newest.csv
+# run: python scripts/subset_submission.py C D          ->  submission_CD_newest.csv
+# run: python scripts/subset_submission.py C D --original
 
 import argparse
 import csv
@@ -43,7 +36,7 @@ COMPARE = {"submission16.csv": "A+B+C+D original, AdaBN (0.836)",
 
 
 def load(letter, newest):
-    """(version, out-of-fold probabilities, test probabilities with TTA + AdaBN) of one member."""
+    # (version, out-of-fold probabilities, test probabilities with TTA + AdaBN) of one member
     name, original_file, oof_key, test_key, pseudo_file = MEMBERS[letter]
     if newest and (OUTPUT_DIR / pseudo_file).exists():
         saved = np.load(OUTPUT_DIR / pseudo_file)
@@ -75,15 +68,15 @@ print(f"ensemble of {'+'.join(letters)}: OOF accuracy {np.mean((out_of_fold >= 0
       f"test masked {predicted.mean():.3f} (labelled data: {labels.mean():.3f})")
 
 suffix = "original" if arguments.original else "newest"
-path = ROOT_DIR / f"submission_{''.join(letters)}_{suffix}.csv"
+path = ROOT_DIR / "submissions" / f"submission_{''.join(letters)}_{suffix}.csv"
 with path.open("w", newline="", encoding="utf-8") as file:
     writer = csv.writer(file)
     writer.writerow(("name", "label"))
     writer.writerows(zip(names, predicted))
 print(f"saved {path.name}")
 for other, description in COMPARE.items():
-    if (ROOT_DIR / other).exists():
-        with (ROOT_DIR / other).open(encoding="utf-8") as file:
+    if (ROOT_DIR / "submissions" / other).exists():
+        with (ROOT_DIR / "submissions" / other).open(encoding="utf-8") as file:
             labels_other = {row["name"]: int(row["label"]) for row in csv.DictReader(file)}
         differing = sum(int(labels_other[n]) != p for n, p in zip(names, predicted))
         print(f"  differs from {other} ({description}) on {differing} labels")

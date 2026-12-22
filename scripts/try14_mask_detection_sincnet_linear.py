@@ -1,57 +1,10 @@
-# Script version of mask_detection_sincnet_linear.ipynb (try 14).
-# Retrains member C with linearly spaced sinc filters and writes submission17.csv: the full
-# ensemble (A + B + new C + D) with AdaBN.
-#
-# Every "# %%" line starts one notebook cell, in the notebook's order; "# %% [markdown]"
-# cells hold the notebook's markdown text as comments. The only addition is the block
-# right below.
-#
-# Run it from the repository root, or from any folder inside it (the code finds the
-# root by looking for train.txt):
-#     python scripts/try14_mask_detection_sincnet_linear.py
-# It also runs cell by cell in VS Code's Interactive Window.
-
-# --- script-only addition (not in the notebook) -------------------------------------
-# Outside Jupyter, draw figures off-screen: plt.show() then doesn't open a window and
-# block the run. The notebook's own savefig calls still save every figure to disk.
-import sys
-import warnings
+# try 14 (not submitted): member C (try 7b's SincNet) retrained with linearly spaced initial sinc
+# filters instead of mel-spaced ones: 80 bands of 99 Hz from 30 Hz to 7.9 kHz
+# run: python scripts/try14_mask_detection_sincnet_linear.py
 
 import matplotlib
 
-if "ipykernel" not in sys.modules:
-    matplotlib.use("Agg")
-    warnings.filterwarnings("ignore", message=".*non-interactive.*cannot be shown")
-# -------------------------------------------------------------------------------------
-
-
-# %% [markdown]
-# # Surgical mask detection: try 14, member C with linearly spaced sinc filters
-#
-# | submission | method | public test |
-# |---|---|---|
-# | 9 | 5-fold SincNet, mel-spaced filters (member C, try 7b) | 0.814 |
-# | 13 | 5-fold SincNet + attention, mel-spaced filters (member D, try 11) | 0.813 |
-# | 14 | members A + B + C + D, 1/4 each | 0.830 |
-# | 16 | submission 14 with AdaBN | **0.836** |
-#
-# **Why.** A SincNet's first layer is 80 band-pass filters, each defined by its two cutoff frequencies. Members C and D start them **mel-spaced**, as in the original SincNet, and the learned-filter plots of tries 7b and 11 show that **the filters barely move during training**. So the initial spacing effectively decides what the network listens to. Mel spacing puts most filters at low frequencies, but a surgical mask mainly removes energy at **high** frequencies:
-#
-# | 80 sinc filters, 30 Hz to 7.9 kHz | below 1 kHz | 1–4 kHz | above 4 kHz | band width |
-# |---|---|---|---|---|
-# | mel spacing (members C, D) | 27 | 33 | 20 | 23–262 Hz |
-# | **linear spacing (try 14)** | 10 | 30 | **40** | 99 Hz each |
-#
-# **What changes.** Member C is retrained with only its initial cutoffs changed (`SINC_INIT = "linear"`): 80 adjacent bands of equal width (99 Hz) from 30 Hz to 7.9 kHz. Everything else is try 7b exactly: architecture, folds, augmentation, mixup, 200 epochs, cosine to 2e-4 by epoch 160, SWA over epochs 161–200, TTA, and AdaBN on the test audio. The cutoffs are still learned.
-#
-# **Why it may help.** Twice as many, narrower filters where the mask acts may make a better SincNet. It also makes C listen differently from D (still mel-spaced), so the two SincNets should share fewer mistakes, which is what has raised the ensemble score every time.
-#
-# **Submission.** `submission17.csv`: the full ensemble with the retrained C, i.e. members A, B, C (linear init) and D, 1/4 each, with AdaBN, exactly as submission 16 (0.836) except for C. The old mel-init C (try 7b) is only used for comparison; its files are kept, and the new C is saved as `sincnet_linear_*`.
-#
-# Runtime: as try 7b, about 9–10 hours on the GTX 1650.
-
-# %%
-"""Try 14: member C retrained with linearly spaced initial sinc filters; full A + B + C + D ensemble."""
+matplotlib.use("Agg")     # figures are saved to files, never shown in a window
 
 import copy
 import csv
@@ -63,18 +16,14 @@ import matplotlib.pyplot as plt
 import numpy as np
 import torch
 from torch import nn
-from torch.nn import functional as F
 from torch.utils.data import DataLoader, TensorDataset
 
 
-# %% [markdown]
-# ## Settings and paths
 
-
-# %%
 # ------------------------------------------------------------
 # paths and training settings
 # ------------------------------------------------------------
+# the repository root is the first folder (here or above) that holds train.txt
 ROOT_DIR = Path.cwd().resolve()
 if not (ROOT_DIR / "train.txt").exists():
     for parent in (ROOT_DIR, *ROOT_DIR.parents):
@@ -88,8 +37,8 @@ TRAIN_DIR = ROOT_DIR / "train" / "train"
 VALIDATION_DIR = ROOT_DIR / "validation" / "validation"
 TEST_DIR = ROOT_DIR / "test" / "test"
 OUTPUT_DIR = ROOT_DIR / "mask_model_output"
-SUBMISSION_FILE = ROOT_DIR / "submission17.csv"         # A + B + C (linear) + D, with AdaBN
-REFERENCE_SUBMISSION = ROOT_DIR / "submission16.csv"    # A + B + C (mel) + D, with AdaBN, 0.836
+SUBMISSION_FILE = ROOT_DIR / "submissions" / "submission17.csv"         # A + B + C (linear) + D, with AdaBN
+REFERENCE_SUBMISSION = ROOT_DIR / "submissions" / "submission16.csv"    # A + B + C (mel) + D, with AdaBN, 0.836
 
 # inputs from earlier tries (must exist)
 TRY5_FOLD_MODEL = OUTPUT_DIR / "transformer_fold_model_1.pt"   # used to check the folds match
@@ -108,7 +57,7 @@ SINCNET_PROBABILITIES = OUTPUT_DIR / "sincnet_linear_probabilities.npz"
 SINCNET_VARIANT = "swa"      # SincNet weights used in the submissions: "swa" | "best_epoch"
 
 # audio
-SAMPLE_RATE = 16_000
+SAMPLE_RATE = 16_000  # every clip is 1 s of 16 kHz audio
 SAMPLES = SAMPLE_RATE        # every clip is cut / padded to 1 s
 
 # model
@@ -131,9 +80,7 @@ WARMUP_EPOCHS = 3
 WEIGHT_DECAY = 5e-4          # as tries 4 and 6; not applied to biases, norms or sinc cutoffs
 GRAD_CLIP = 5.0
 LOG_EVERY = 5
-SEED = 42
-
-# augmentation (training only), the waveform versions of try 4's
+SEED = 42                    # fixes the split into folds (the same in every script); nothing else is seeded
 SPEED_RANGE = (0.88, 1.12)   # tempo + pitch
 MAX_SHIFT = 1280             # samples (80 ms)
 UPSAMPLE = 4                 # band-limited oversampling before interpolation
@@ -158,67 +105,46 @@ DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 print(DEVICE)
 
 
-# %% [markdown]
-# ## Reading audio
-#
-# The same reader as before. The mel-spectrogram functions in this cell are not used in this notebook.
+# reading audio as before
 
 
-# %%
 # ------------------------------------------------------------
-# read manifests and convert audio into mel-spectrograms
+# read manifests and audio
 # ------------------------------------------------------------
 def read_manifest(path, has_labels):
-    names = []
-    labels = []
-
+    # file names (and their 0/1 labels) from a manifest: train.txt lines are "name.wav,label",
+    # test.txt lines are just "name.wav"
+    names, labels = [], []
     with path.open("r", newline="", encoding="utf-8-sig") as file:
         for row in csv.reader(file):
             if not row:
-                continue
-
-            name = row[0].strip()
+                continue                      # blank line at the end of the file
+            names.append(row[0].strip())
             if has_labels:
-                try:
-                    label = int(row[1])
-                except (IndexError, ValueError):
-                    if name.lower() in ("name", "filename"):
-                        continue
-                    raise ValueError(f"Invalid label row in {path}: {row}") from None
-
-                if label not in (0, 1):
-                    raise ValueError(f"Expected label 0 or 1, got {label}")
-                labels.append(label)
-
-            names.append(name)
-
-    if not names:
-        raise ValueError(f"No files listed in {path}")
+                labels.append(int(row[1]))
     return names, np.asarray(labels, dtype=np.int64) if has_labels else None
 
 
 def load_audio(path):
     with wave.open(str(path), "rb") as wav_file:
         channels = wav_file.getnchannels()
-        sample_width = wav_file.getsampwidth()
         sample_rate = wav_file.getframerate()
+        # 16-bit PCM samples, scaled to [-1, 1)
         audio = np.frombuffer(
             wav_file.readframes(wav_file.getnframes()), dtype="<i2"
         ).astype(np.float32) / 32768.0
-
-    if sample_width != 2:
-        raise ValueError(f"Expected 16-bit PCM audio: {path}")
-    if audio.size == 0:
-        raise ValueError(f"Audio file is empty: {path}")
+    # stereo is averaged to mono
     if channels > 1:
         audio = audio.reshape(-1, channels).mean(axis=1)
 
+    # other sample rates are resampled by linear interpolation
     if sample_rate != SAMPLE_RATE:
         old_times = np.arange(audio.size) / sample_rate
         new_size = round(audio.size * SAMPLE_RATE / sample_rate)
         new_times = np.arange(new_size) / SAMPLE_RATE
         audio = np.interp(new_times, old_times, audio).astype(np.float32)
 
+    # cut or zero-pad to exactly one second, so every clip has the same size
     if audio.size > SAMPLE_RATE:
         audio = audio[:SAMPLE_RATE]
     elif audio.size < SAMPLE_RATE:
@@ -226,52 +152,14 @@ def load_audio(path):
     return audio.astype(np.float32)
 
 
-def make_mel_filterbank():
-    mel_max = 2595.0 * np.log10(1.0 + (SAMPLE_RATE / 2) / 700.0)
-    mel_points = np.linspace(0.0, mel_max, MEL_BINS + 2)
-    hz_points = 700.0 * (10.0 ** (mel_points / 2595.0) - 1.0)
-    frequencies = np.linspace(0.0, SAMPLE_RATE / 2, FFT_SIZE // 2 + 1)
-    filters = np.zeros((MEL_BINS, len(frequencies)), dtype=np.float32)
-
-    for index in range(MEL_BINS):
-        low, center, high = hz_points[index : index + 3]
-        rising = (frequencies - low) / max(center - low, 1e-12)
-        falling = (high - frequencies) / max(high - center, 1e-12)
-        filters[index] = np.maximum(0.0, np.minimum(rising, falling))
-
-    return filters
+# the same folds as every earlier script (checked against a saved checkpoint below)
 
 
-def make_spectrogram(audio, filters):
-    padding = FFT_SIZE // 2
-    audio = np.pad(audio, (padding, padding), mode="reflect")
-    frames = np.lib.stride_tricks.sliding_window_view(audio, FFT_SIZE)[::HOP_SIZE]
-    spectrum = np.fft.rfft(frames * np.hanning(FFT_SIZE), axis=1)
-    power = spectrum.real**2 + spectrum.imag**2
-    mel_power = power @ filters.T
-    return np.log(np.maximum(mel_power, 1e-10)).T[np.newaxis].astype(np.float32)
-
-
-def load_spectrograms(directory, names, filters):
-    spectrograms = []
-    for number, name in enumerate(names, start=1):
-        audio = load_audio(directory / name)
-        spectrograms.append(make_spectrogram(audio, filters))
-        if number % 1000 == 0:
-            print(f"processed {number}/{len(names)} files in {directory.name}")
-    return np.stack(spectrograms)
-
-
-# %% [markdown]
-# ## Stratified cross-validation folds
-#
-# Same function and seed as tries 4 and 5; the folds are checked against a try 5 checkpoint before training.
-
-
-# %%
 # ------------------------------------------------------------
 # split the labelled data into balanced folds
 # ------------------------------------------------------------
+# stratified folds: masked and unmasked clips are dealt out separately, so every fold has the same
+# class balance
 def make_folds(labels):
     rng = np.random.default_rng(SEED)
     folds = [[] for _ in range(FOLDS)]
@@ -285,17 +173,9 @@ def make_folds(labels):
     return [np.asarray(sorted(fold), dtype=np.int64) for fold in folds]
 
 
-# %% [markdown]
-# ## SincNet, written from scratch
-#
-# `SincConv` builds its 80 kernels on every forward pass from the learned cutoffs. A band-pass filter from `low` to `high` Hz, sampled at time `t`, is
-#
-# $$h(t) = \frac{\sin(2\pi f_{high} t) - \sin(2\pi f_{low} t)}{\pi t},$$
-#
-# the difference between two ideal low-pass (sinc) filters. It is multiplied by a Hamming window, so the 251-tap version doesn't ripple, and divided by its center value, as in the original SincNet. Narrow filters therefore have a higher gain; the BatchNorm right after the layer evens out the 80 output levels. The cutoffs are stored in kHz. Adam moves each parameter by roughly the learning rate per step, so in Hz they would barely move. In kHz they can move by a few hundred Hz over training.
+# SincNet on one 1-second clip (16000 samples)
 
 
-# %%
 # ------------------------------------------------------------
 # SincNet-style network (implemented here; nothing pretrained)
 # ------------------------------------------------------------
@@ -307,12 +187,12 @@ def mel_to_hz(mel):
     return 700.0 * (10.0 ** (mel / 2595.0) - 1.0)
 
 
+# SincNet's first layer (Ravanelli & Bengio, 2018), written from scratch
 class SincConv(nn.Module):
-    """Band-pass filterbank whose only learned parameters are each filter's cutoffs."""
+    # band-pass filterbank whose only learned parameters are each filter's cutoffs
 
     def __init__(self, filters, kernel_size, sample_rate, min_low_hz, min_band_hz):
         super().__init__()
-        assert kernel_size % 2 == 1, "kernel_size must be odd"
         self.kernel_size = kernel_size
         self.sample_rate = sample_rate
         self.min_low_hz = min_low_hz
@@ -321,23 +201,26 @@ class SincConv(nn.Module):
         # initial bands: adjacent, from min_low_hz up to Nyquist, spaced by SINC_INIT:
         # "linear" = equal width in Hz (try 14), "mel" = equal width on the mel scale (tries 6-11)
         top = sample_rate / 2 - (min_low_hz + min_band_hz)
-        if SINC_INIT == "linear":
+        if SINC_INIT == "linear":                         # equal-width adjacent bands
             edges = np.linspace(min_low_hz, top, filters + 1)
-        elif SINC_INIT == "mel":
+        else:                                             # "mel": equally spaced on the mel scale
+            # initial band edges: equally spaced on the mel scale
             edges = mel_to_hz(np.linspace(hz_to_mel(min_low_hz), hz_to_mel(top), filters + 1))
-        else:
-            raise ValueError(f"unknown SINC_INIT {SINC_INIT!r}")
+        # the cutoffs are stored in kHz: Adam moves a parameter by about the learning rate per
+        # step, so in Hz they would barely move
         self.low_khz = nn.Parameter(torch.tensor(edges[:-1] / 1000, dtype=torch.float32).view(-1, 1))
         self.band_khz = nn.Parameter(torch.tensor(np.diff(edges) / 1000, dtype=torch.float32).view(-1, 1))
 
         half = (kernel_size - 1) // 2
+        # the kernel is symmetric, so only its left half is computed; t < 0 in seconds
         time = torch.arange(-half, 0, dtype=torch.float32).view(1, -1) / sample_rate
         window = torch.hamming_window(kernel_size, periodic=False)[:half].view(1, -1)
         self.register_buffer("angular_time", 2 * np.pi * time)    # 2*pi*t, left half only
         self.register_buffer("window", window)
 
     def cutoffs(self):
-        """Low and high cutoff of every filter, in Hz, shape (filters, 1)."""
+        # low and high cutoff of every filter, in Hz, shape (filters, 1)
+        # abs and the minimums keep every band valid
         low = self.min_low_hz + 1000 * self.low_khz.abs()
         high = torch.clamp(low + self.min_band_hz + 1000 * self.band_khz.abs(),
                            self.min_low_hz, self.sample_rate / 2)
@@ -349,7 +232,9 @@ class SincConv(nn.Module):
         # the filters are symmetric: compute the left half and mirror it
         left = (torch.sin(high * self.angular_time) - torch.sin(low * self.angular_time)) \
             / (self.angular_time / 2) * self.window
-        center = 2 * band
+        center = 2 * band  # the value at t = 0 (the limit of the formula)
+        # left half, centre, mirrored right half; divided by the centre value as in the original
+        # SincNet, so narrow filters have a higher gain (the BatchNorm after the layer evens this out)
         kernels = torch.cat((left, center, left.flip(1)), dim=1) / (2 * band)
         return kernels.unsqueeze(1)                              # (filters, 1, kernel_size)
 
@@ -357,6 +242,8 @@ class SincConv(nn.Module):
         # Same result as F.conv1d(audio, kernels, padding=kernel_size // 2), computed
         # by FFT: a 251-tap direct convolution over 16000 samples is very slow on GPU.
         samples = audio.shape[-1]
+        # the convolution is done as a product of FFTs: the same output as a 251-tap convolution,
+        # but about 16x faster on the GPU
         size = 1 << (samples + self.kernel_size - 2).bit_length()   # power of 2 >= linear length
         spectrum = torch.fft.rfft(audio, n=size)                    # (batch, 1, bins)
         response = torch.fft.rfft(self.kernels(), n=size)           # (filters, 1, bins)
@@ -365,6 +252,7 @@ class SincConv(nn.Module):
         return filtered[..., half : half + samples]                 # (batch, filters, samples)
 
 
+# the 1-D version of the residual block: two convolutions over time, a shortcut, max pooling
 class ResidualBlock1d(nn.Module):
     def __init__(self, input_channels, output_channels, kernel_size, pool):
         super().__init__()
@@ -379,6 +267,7 @@ class ResidualBlock1d(nn.Module):
         if input_channels == output_channels:
             self.skip = nn.Identity()
         else:
+            # a 1x1 convolution matches the channel count when it changes
             self.skip = nn.Sequential(
                 nn.Conv1d(input_channels, output_channels, 1, bias=False),
                 nn.BatchNorm1d(output_channels),
@@ -413,6 +302,7 @@ class SincNet(nn.Module):
         if audio.dim() == 2:
             audio = audio.unsqueeze(1)
         features = self.blocks(self.after_sinc(self.sinc(audio)))
+        # statistics pooling: the mean and standard deviation of every channel over time
         pooled = torch.cat((features.mean(dim=2), features.std(dim=2)), dim=1)
         return self.head(pooled).squeeze(1)
 
@@ -421,40 +311,34 @@ print(f"SincNet: {sum(p.numel() for p in SincNet().parameters()):,} parameters "
       f"({2 * SINC_FILTERS} of them in the sinc layer)")
 
 
-# %% [markdown]
-# ## Waveform augmentation
-#
-# `transform_waveforms` does everything in one pass per batch, on the GPU:
-# 1. FFT of the clip. In training, multiply by a random tilt/EQ curve and zero one random frequency band.
-# 2. Inverse FFT at 4× the length, a band-limited upsampling.
-# 3. Read the upsampled signal at the new positions, giving the speed change and time shift; positions outside the clip become silence.
-# 4. Normalize loudness again. In training, silence one random time span.
-#
-# The same function with fixed `speed` and `shift` and no EQ or masks gives the TTA views.
+# the augmentation of try 4, done on the waveform in one pass per batch on the GPU
+# (transform_waveforms): speed change, time shift, random tilt/EQ, one frequency mask and one time
+# mask
 
 
-# %%
 # ------------------------------------------------------------
 # waveform augmentation helpers
 # ------------------------------------------------------------
 def normalize_loudness(audio):
-    """Remove DC and scale every clip to unit RMS. audio: (batch, samples)."""
+    # remove DC and scale every clip to unit RMS
     audio = audio - audio.mean(dim=1, keepdim=True)
+    # unit RMS: every clip gets the same overall loudness
     return audio / audio.pow(2).mean(dim=1, keepdim=True).sqrt().clamp_min(1e-4)
 
 
 def mel_position(bins, device):
-    """Position of each rFFT bin on the mel axis, from -0.5 (0 Hz) to 0.5 (Nyquist)."""
+    # position of each rFFT bin on the mel axis, from -0.5 (0 Hz) to 0.5 (Nyquist)
     frequencies = torch.linspace(0, SAMPLE_RATE / 2, bins, device=device)
     mel = 2595.0 * torch.log10(1.0 + frequencies / 700.0)
     return (mel / mel[-1] - 0.5).view(1, -1)
 
 
 def random_eq(batch_size, position):
-    """Random tilt + smooth EQ curve over the mel axis, natural-log power units (as try 4)."""
+    # random tilt + smooth EQ curve over the mel axis, natural-log power units (as try 4)
     device = position.device
     tilt = torch.empty(batch_size, 1, device=device).uniform_(-TILT_RANGE, TILT_RANGE)
-    gain = tilt * position
+    gain = tilt * position  # a straight line: louder highs and quieter lows, or the reverse
+    # plus 3 cosines of growing frequency and shrinking amplitude: a smooth random EQ curve
     for k in (1, 2, 3):
         amplitude = torch.empty(batch_size, 1, device=device).uniform_(-EQ_AMPLITUDE, EQ_AMPLITUDE) / k
         phase = torch.rand(batch_size, 1, device=device) * 2 * np.pi
@@ -462,6 +346,7 @@ def random_eq(batch_size, position):
     return gain
 
 
+# SpecAugment on audio: zero one random band of the spectrum
 def frequency_mask(batch_size, position):
     keep = torch.ones(batch_size, position.shape[1], dtype=torch.bool, device=position.device)
     for _ in range(FREQ_MASKS):
@@ -471,6 +356,7 @@ def frequency_mask(batch_size, position):
     return keep
 
 
+# and silence one random time span of up to 100 ms
 def time_mask(audio):
     batch_size, samples = audio.shape
     positions = torch.arange(samples, device=audio.device).view(1, -1)
@@ -482,10 +368,7 @@ def time_mask(audio):
 
 
 def transform_waveforms(audio, speed=None, shift=None, eq=False, masks=False):
-    """Speed change (tempo + pitch) and time shift; optionally random EQ and masking.
-
-    audio: (batch, samples). speed / shift: None = random per clip, or a fixed value.
-    """
+    # speed change (tempo + pitch) and time shift; optionally random EQ and masking
     batch_size, samples = audio.shape
     device = audio.device
     if speed is None:
@@ -499,18 +382,24 @@ def transform_waveforms(audio, speed=None, shift=None, eq=False, masks=False):
 
     speed, shift = per_clip(speed), per_clip(shift)
 
+    # 1. FFT; in training, multiply by a random tilt/EQ curve and zero one random band
     spectrum = torch.fft.rfft(audio, dim=1)
     if eq or masks:
         position = mel_position(spectrum.shape[1], device)
         if eq:
+            # a gain g in log power is exp(g / 2) in amplitude
             spectrum = spectrum * torch.exp(random_eq(batch_size, position) / 2)
         if masks:
             spectrum = spectrum * frequency_mask(batch_size, position)
     long_length = samples * UPSAMPLE
+    # 2. inverse FFT at 4x the length: band-limited upsampling. Linear interpolation at 16 kHz
+    # would muffle the high frequencies, which is exactly the mask cue
     upsampled = torch.fft.irfft(spectrum, n=long_length, dim=1) * UPSAMPLE
 
     time = torch.arange(samples, device=device, dtype=torch.float32).view(1, -1)
     center = (samples - 1) / 2
+    # 3. read the upsampled signal at new positions: speed > 1 is faster and higher (tempo and
+    # pitch change together, like another speaker); positions outside the clip become silence
     source = (center + (time - center - shift) * speed) * UPSAMPLE
     valid = (source >= 0) & (source <= long_length - 1)
     lower = source.floor().clamp(0, long_length - 2)
@@ -519,33 +408,30 @@ def transform_waveforms(audio, speed=None, shift=None, eq=False, masks=False):
     resampled = (upsampled.gather(1, lower) * (1 - fraction)
                  + upsampled.gather(1, lower + 1) * fraction) * valid
 
+    # 4. normalize the loudness again; in training, silence one random span
     resampled = normalize_loudness(resampled)
     return time_mask(resampled) if masks else resampled
 
 
 def augment_batch(audio):
-    """Full training augmentation."""
+    # full training augmentation
     return transform_waveforms(audio, eq=True, masks=True)
 
 
-# %% [markdown]
-# ## Plots
 
-
-# %%
 # ------------------------------------------------------------
 # plotting helpers
 # ------------------------------------------------------------
 def log_spectrogram(audio):
-    """Log-power STFT for display only (linear frequency axis, 0-8 kHz)."""
+    # log-power STFT for display only (linear frequency axis, 0-8 kHz)
     window = torch.hann_window(512)
     power = torch.stft(audio, 512, 160, window=window, return_complex=True).abs().pow(2)
     return (10 * torch.log10(power.clamp_min(1e-10))).numpy()
 
 
 def plot_augmentation_examples(audio, labels, file_path):
-    """Two clips per class, original next to each augmentation (shown as spectrograms)."""
-    generator = np.random.default_rng(SEED)
+    # two clips per class, original next to each augmentation (shown as spectrograms)
+    generator = np.random.default_rng()
     rows = []
     for label in (0, 1):
         candidates = np.flatnonzero(labels.numpy() == label)
@@ -563,7 +449,6 @@ def plot_augmentation_examples(audio, labels, file_path):
         len(rows), len(settings), figsize=(20, 2.8 * len(rows)),
         sharex=True, sharey=True, constrained_layout=True,
     )
-    torch.manual_seed(SEED)
     for row, (index, label) in enumerate(rows):
         clip = audio[index : index + 1]
         lower, upper = np.percentile(log_spectrogram(clip[0]), (5, 99.5))
@@ -583,11 +468,9 @@ def plot_augmentation_examples(audio, labels, file_path):
     figure.colorbar(image, ax=axes, label="power (dB)", shrink=0.6)
     figure.suptitle("Waveform augmentation, shown as spectrograms of the augmented audio", fontsize=13)
     figure.savefig(file_path, dpi=130)
-    plt.show()
-
-
+    plt.close("all")
 def plot_learned_filters(initial, learned, file_path):
-    """Sinc filter bands before training vs after (each fold), and where their centers sit."""
+    # sinc filter bands before training vs after (each fold), and where their centers sit
     figure, axes = plt.subplots(1, 2, figsize=(15, 5), constrained_layout=True)
 
     def sorted_bands(bands):
@@ -625,11 +508,9 @@ def plot_learned_filters(initial, learned, file_path):
             axis.spines[side].set_visible(False)
     figure.suptitle("What the SincNet front-end learned to listen to", fontsize=13)
     figure.savefig(file_path, dpi=150)
-    plt.show()
-
-
+    plt.close("all")
 def plot_model_agreement(first, second, labels, first_name, second_name, file_path):
-    """Out-of-fold probabilities of two models against each other, by true label."""
+    # out-of-fold probabilities of two models against each other, by true label
     labels = labels.numpy()
     figure, axis = plt.subplots(figsize=(6.5, 6), constrained_layout=True)
     for label, name, color in ((0, "no mask", TRAIN_COLOR), (1, "mask", VALIDATION_COLOR)):
@@ -647,11 +528,9 @@ def plot_model_agreement(first, second, labels, first_name, second_name, file_pa
     for side in ("top", "right"):
         axis.spines[side].set_visible(False)
     figure.savefig(file_path, dpi=150)
-    plt.show()
-
-
+    plt.close("all")
 def plot_histories(histories, series, title, file_path, marker_epoch=None, marker_label=None):
-    """Loss and accuracy side by side: thin line per run, bold line for the mean."""
+    # loss and accuracy side by side: thin line per run, bold line for the mean
     max_epochs = max(len(history["train_loss"]) for history in histories)
     epochs = np.arange(1, max_epochs + 1)
     figure, axes = plt.subplots(1, 2, figsize=(14, 5), constrained_layout=True)
@@ -681,21 +560,17 @@ def plot_histories(histories, series, title, file_path, marker_epoch=None, marke
     axes[0].legend(frameon=False)
     figure.suptitle(title, fontsize=13)
     figure.savefig(file_path, dpi=150)
-    plt.show()
+    plt.close("all")
+# the loop of tries 4 and 5, on waveforms (no per-bin mean/std: every clip is already
+# loudness-normalized), with mixup, a short warmup and a cosine decay to the SWA learning rate
 
 
-# %% [markdown]
-# ## Training, evaluation, and inference
-#
-# The same loop as tries 4 and 5, on waveforms: there is no per-bin mean/std, because every clip is already loudness-normalized. Training uses mixup, a 3-epoch warmup, then a cosine decay to the SWA learning rate, which then stays constant. Weight decay is not applied to biases, norms, or the sinc cutoffs, since it would pull every cutoff toward 0 Hz. `adapt_batchnorm` (AdaBN) works on the 1D BatchNorm layers.
-
-
-# %%
 # ------------------------------------------------------------
 # training, evaluation, and inference
 # ------------------------------------------------------------
+# mixup: every clip is blended with a random partner from the batch
 def mixup(audio, labels):
-    """Blend every clip with a random partner from the batch; blend the labels the same way."""
+    # blend every clip with a random partner from the batch; blend the labels the same way
     if MIXUP_ALPHA <= 0:
         return audio, labels
     weight = torch.distributions.Beta(MIXUP_ALPHA, MIXUP_ALPHA).sample((audio.shape[0], 1))
@@ -707,7 +582,7 @@ def mixup(audio, labels):
 
 
 def train_epoch(model, loader, optimizer, loss_function):
-    """One epoch with augmentation + mixup. Accuracy counts the dominant clip's label."""
+    # one epoch with augmentation + mixup
     model.train()
     total_loss, correct, total = 0.0, 0, 0
     for audio, labels in loader:
@@ -716,9 +591,11 @@ def train_epoch(model, loader, optimizer, loss_function):
         logits = model(audio)
         loss = loss_function(logits, targets)
         loss.backward()
+        # limits the size of the gradient, against unstable steps
         nn.utils.clip_grad_norm_(model.parameters(), GRAD_CLIP)
         optimizer.step()
         total_loss += loss.item() * targets.size(0)
+        # accuracy counts the label of the dominant clip
         correct += ((logits >= 0) == (targets >= 0.5)).sum().item()
         total += targets.size(0)
     return total_loss / total, correct / total
@@ -738,7 +615,7 @@ def evaluate(model, loader, loss_function):
 
 
 def predict(model, audio, view=None):
-    """Probabilities for one view; view = (speed, shift) or None."""
+    # probabilities for one view; view = (speed, shift) or None
     model.eval()
     loader = DataLoader(TensorDataset(audio), batch_size=BATCH_SIZE, shuffle=False)
     predictions = []
@@ -756,11 +633,14 @@ def predict_tta(model, audio):
 
 
 def adapt_batchnorm(model, audio):
-    """AdaBN: copy of the model with BatchNorm statistics re-estimated on these clips."""
+    # AdaBN: copy of the model with BatchNorm statistics re-estimated on these clips
     adapted = copy.deepcopy(model)
     adapted.eval()
     for module in adapted.modules():
+        # 1-D and 2-D BatchNorm layers alike
         if isinstance(module, nn.modules.batchnorm._BatchNorm):
+            # forget the training statistics and recompute them from these clips (no labels used);
+            # the learned weights stay the same
             module.reset_running_stats()
             module.momentum = None
             module.train()
@@ -771,23 +651,28 @@ def adapt_batchnorm(model, audio):
     return adapted
 
 
+# Binary cross-entropy on the logit. pos_weight = (unmasked clips) / (masked clips) gives
+# both classes the same total weight, so a small class imbalance doesn't bias the model.
 def make_loss_function(labels):
     class_counts = torch.bincount(labels.long(), minlength=2).float()
     return nn.BCEWithLogitsLoss(pos_weight=(class_counts[0] / class_counts[1]).to(DEVICE))
 
 
 def make_optimizer(model, epochs):
-    """AdamW (no decay on biases, norms, sinc cutoffs); warmup, cosine to the SWA rate, constant."""
+    # AdamW (no decay on biases, norms, sinc cutoffs); warmup, cosine to the SWA rate, constant
     decay, no_decay = [], []
     for name, parameter in model.named_parameters():
+        # no weight decay on biases, norms and the sinc cutoffs (it would pull every cutoff to 0 Hz)
         (no_decay if parameter.ndim <= 1 or name.startswith("sinc.") else decay).append(parameter)
     optimizer = torch.optim.AdamW(
         [{"params": decay, "weight_decay": WEIGHT_DECAY},
          {"params": no_decay, "weight_decay": 0.0}],
         lr=LEARNING_RATE,
     )
+    # learning rate: warmup, cosine down to the SWA rate by SWA_START, then constant
     floor = SWA_LEARNING_RATE / LEARNING_RATE
 
+    # learning-rate factor: linear warmup over WARMUP_EPOCHS, then a cosine down to the floor
     def schedule(epoch):                      # epoch index: 0 = first epoch
         if epoch < WARMUP_EPOCHS:
             return (epoch + 1) / WARMUP_EPOCHS
@@ -805,31 +690,31 @@ def new_history():
     )}
 
 
+# fraction of clips whose thresholded probability equals the label
 def accuracy(probabilities, labels, threshold=0.5):
     labels = labels.numpy() if torch.is_tensor(labels) else labels
     return float(np.mean((probabilities >= threshold) == labels))
 
 
+# binary cross-entropy of probabilities: -mean(y log p + (1 - y) log(1 - p)); lower is better.
+# It rewards confident correct answers, so it picks ensemble weights better than accuracy
 def log_loss(probabilities, labels):
-    probabilities = np.clip(probabilities, 1e-6, 1 - 1e-6)
+    probabilities = np.clip(probabilities, 1e-6, 1 - 1e-6)  # avoid log(0)
     return float(-np.mean(labels * np.log(probabilities) + (1 - labels) * np.log(1 - probabilities)))
 
 
+# the current pass band of every sinc filter, in Hz
 def sinc_bands(model):
     low, high = model.sinc.cutoffs()
     return low.detach().cpu().numpy().ravel(), high.detach().cpu().numpy().ravel()
 
 
-# %% [markdown]
-# ## Load audio and plot the augmentation
+# ===== end of definitions: everything below loads the data and trains =====
 
 
-# %%
 # ------------------------------------------------------------
 # load every split as loudness-normalized waveforms
 # ------------------------------------------------------------
-torch.manual_seed(SEED)
-np.random.seed(SEED)
 OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 
 train_names, train_labels = read_manifest(TRAIN_LABELS, has_labels=True)
@@ -837,6 +722,7 @@ validation_names, validation_labels = read_manifest(VALIDATION_LABELS, has_label
 test_names, _ = read_manifest(TEST_NAMES, has_labels=False)
 
 
+# every clip as a loudness-normalized waveform; SincNet needs no spectrogram
 def load_waveforms(directory, names):
     audio = np.stack([load_audio(directory / name) for name in names])
     print(f"loaded {len(names)} clips from {directory.name}")
@@ -852,13 +738,9 @@ print(f"labelled {tuple(all_audio.shape)}, test {tuple(test_audio.shape)}")
 plot_augmentation_examples(all_audio, all_labels, AUGMENTATION_PLOT)
 
 
-# %% [markdown]
-# ## Load members A, B, D and the old C
-#
-# Checks that the labels, the test order and the folds match before spending hours on training, then loads the out-of-fold (all 9000 clips) and test predictions (TTA, and TTA + AdaBN) of the members of submission 16. A, B and D stay in the ensemble; the old, mel-init C (try 7b) is only kept to compare with the retrained one.
+# load members A, B and D and the old C (for comparison); labels, test order and folds must match
 
 
-# %%
 # ------------------------------------------------------------
 # out-of-fold and test probabilities of members A, B, D and the old C
 # ------------------------------------------------------------
@@ -869,6 +751,7 @@ assert np.array_equal(try5_checkpoint["fold_indices"], folds[0]), "folds differ 
 del try5_checkpoint
 
 
+# an earlier member's saved predictions; labels and test clips must be in the same order
 def load_member(path):
     saved = np.load(path)
     assert np.array_equal(saved["labels"], labels), f"{path.name}: label order differs"
@@ -893,21 +776,10 @@ for name, (out_of_fold, _, _) in previous_members.items():
     print(f"{name:<32} out-of-fold accuracy {accuracy(out_of_fold, labels):.4f}, "
           f"log loss {log_loss(out_of_fold, labels):.4f}")
 
-# %% [markdown]
-# ## 5-fold cross-validation of SincNet with SWA
-#
-# Same folds as tries 4 and 5. Each fold:
-# 1. trains for 200 epochs with augmentation + mixup;
-# 2. from epoch 161 on, adds the current weights to a running average (SWA);
-# 3. recomputes the averaged model's BatchNorm statistics on the clean training clips;
-# 4. predicts its 1800 held-out clips (TTA) and the test set with both the SWA model and the single best epoch (lowest validation loss).
-#
-# The held-out scores of the two can be compared directly. One caveat: the best epoch was *chosen* using those same held-out clips, so its score is slightly optimistic. SWA involves no such choice.
-#
-# With mixup, training loss can't go near 0, because blended targets like 0.3 can't be predicted exactly. Training accuracy counts the label of the dominant clip in each mix.
+# each fold trains for 200 epochs with augmentation + mixup, averages the weights of epochs 161-200
+# (SWA), recomputes the BatchNorm statistics on the clean training clips
 
 
-# %%
 # ------------------------------------------------------------
 # 5-fold CV of SincNet with SWA + mixup, on the same folds
 # ------------------------------------------------------------
@@ -924,7 +796,6 @@ print(f"{FOLDS}-fold CV on {len(all_labels)} clips; "
       f"{EPOCHS} epochs per fold, averaging epochs {SWA_START + 1}-{EPOCHS}")
 
 for fold_number, fold_indices in enumerate(folds, start=1):
-    torch.manual_seed(SEED + fold_number)
     training_indices = np.setdiff1d(all_indices, fold_indices)
     loss_function = make_loss_function(all_labels[training_indices])
     training_loader = DataLoader(
@@ -940,7 +811,9 @@ for fold_number, fold_indices in enumerate(folds, start=1):
     )
 
     model = SincNet().to(DEVICE)
-    swa_model = AveragedModel(model)
+    # SWA (stochastic weight averaging): at a constant learning rate the weights keep moving around
+    # a good region
+    swa_model = AveragedModel(model)  # keeps the running average of the weights
     optimizer, scheduler = make_optimizer(model, EPOCHS)
     history = new_history()
     best_loss, best_epoch, best_state = float("inf"), 0, None
@@ -961,7 +834,7 @@ for fold_number, fold_indices in enumerate(folds, start=1):
             best_loss, best_epoch = valid_loss, epoch
             best_state = copy.deepcopy(model.state_dict())
         if epoch > SWA_START:
-            swa_model.update_parameters(model)
+            swa_model.update_parameters(model)  # add this epoch's weights to the average
 
         if improved or epoch % LOG_EVERY == 0:
             print(
@@ -971,7 +844,8 @@ for fold_number, fold_indices in enumerate(folds, start=1):
                 + ("  *best" if improved else "") + ("  [averaging]" if epoch > SWA_START else "")
             )
 
-    # SWA model: averaged weights + BatchNorm statistics recomputed on clean training clips
+    # SWA model: the averaged weights match no epoch's BatchNorm statistics, so recompute them
+    # on clean training clips
     update_bn(clean_training_loader, swa_model, device=DEVICE)
     averaged = swa_model.module
     swa_loss, swa_accuracy = evaluate(averaged, fold_loader, loss_function)
@@ -1011,7 +885,6 @@ for variant, values in out_of_fold_variants.items():
 print(f"  {'old C (mel init)':<20} {accuracy(mel_sincnet_out_of_fold, labels):38.4f} "
       f"{log_loss(mel_sincnet_out_of_fold, labels):10.4f}")
 
-assert SINCNET_VARIANT in out_of_fold_variants, f"unknown SINCNET_VARIANT {SINCNET_VARIANT!r}"
 sinc_out_of_fold = out_of_fold_variants[SINCNET_VARIANT]
 print(f"\nused in the submissions: SincNet '{SINCNET_VARIANT}'")
 print("SincNet 5-fold ensemble, predicted mask fraction on test:")
@@ -1029,28 +902,17 @@ plot_histories(
 )
 
 
-# %% [markdown]
-# ## What the sinc filters learned
-#
-# Left: the pass band of each of the 80 filters, before training (gray, linear spacing) and after training (blue, last fold's SWA model). Right: how many filters have their center in each 500 Hz band, before training and averaged over the 5 trained folds. If the blue line rises above the gray one somewhere, the network moved filters there to get finer frequency detail in that range.
+# Plot the pass band of each sinc filter before and after training, and how many filter
+# centres fall in each 500 Hz band.
 
 
-# %%
 plot_learned_filters(initial_bands, learned_bands, FILTER_PLOT)
 
 
-# %% [markdown]
-# ## The retrained C in the ensemble, and the submission
-#
-# Printed:
-# * the out-of-fold accuracy and log loss of A, B, D, the old C and the new C on all 9000 clips;
-# * for each of them, how often it disagrees with the new C and how correlated their errors are. The interesting number is the new C vs. D: lower than the old C vs. D (0.56) means the two SincNets now share fewer mistakes;
-# * the ensemble with the old C (submission 16) and with the new C (submission 17): out-of-fold accuracy and log loss, the share of test clips predicted masked (with AdaBN), and how many test labels differ from submission 16.
-#
-# Then `submission17.csv` is written: A + B + new C + D, 1/4 each, with TTA + AdaBN. Out-of-fold scores come from seen speakers, so small differences are weak evidence for the test set.
+# compare the new C with the old one: out-of-fold scores, and how often it disagrees with D (lower
+# than the old C's 0.56 error correlation means the two SincNets share fewer mistakes)
 
 
-# %%
 # ------------------------------------------------------------
 # compare, write submission17.csv
 # ------------------------------------------------------------
