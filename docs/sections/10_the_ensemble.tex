@@ -1,0 +1,82 @@
+% The ensemble
+%=====================================================================================
+\section{The ensemble}
+\label{sec:ensemble}
+%=====================================================================================
+
+The final detector (submission 30) averages the probabilities of the five members with equal weights
+and calls a clip masked if the average is at least 0.5. Each of A--D is itself the average of 5 fold
+models (with AdaBN) over 7 TTA views; F averages 15 networks. Table~\ref{tab:final} lists the members.
+
+\begin{table}[!ht]
+\centering
+\small
+\begin{tabular}{@{}l l cc c@{}}
+\toprule
+member & adaptation & OOF acc. & log loss & test masked \\
+\midrule
+A. residual CNN (try 8)            & AdaBN                         & 0.8630 & 0.3209 & 58.4\% \\
+B. CNN + transformer (try 25)      & pseudo-l.\ + DANN + AdaBN  & 0.8820 & 0.2880 & 55.6\% \\
+C. SincNet (try 23)                & DANN + AdaBN                  & 0.9010 & 0.2596 & 54.5\% \\
+D. SincNet + attention (try 22)    & pseudo-l.\ + DANN + AdaBN  & 0.9110 & 0.2431 & 56.3\% \\
+F. Fisher vector network (try 30)  & pseudo-l.\ + DANN              & 0.8697 & 0.3249 & 48.5\% \\
+\midrule
+ensemble, $\tfrac15$ each (submission 30) &                        & \best{0.9429} & \best{0.2384} & 55.2\% \\
+\bottomrule
+\end{tabular}
+\caption{The final ensemble.}
+\label{tab:final}
+\end{table}
+
+\subsection{Why averaging helps here}
+Adding copies of similar models only averages away their independent errors; the errors they share
+remain. Only members that make \emph{different} mistakes reduce those, which is why very different
+models were combined, and why a weaker but different member can be worth more than a better copy of
+an existing one. Figure~\ref{fig:errcorr} confirms it: the out-of-fold errors correlate highly within
+the two families (0.45 for A--B, 0.56 for C--D) but only 0.19--0.25 between them, and member F is the
+most independent (0.16--0.19 with every other member). Out of fold, all five members agree on 68\% of
+the clips; on the test set only on 60\%, so the ensemble has the most to offer on new speakers.
+
+\begin{figure}[t]
+\centering
+\begin{subfigure}[t]{0.38\textwidth}
+  \centering
+  \includegraphics[width=\textwidth]{error_correlation.pdf}
+  \caption{Correlation between members' OOF errors.}
+  \label{fig:errcorr}
+\end{subfigure}\hfill
+\begin{subfigure}[t]{0.60\textwidth}
+  \centering
+  \includegraphics[width=\textwidth]{member_folds.pdf}
+  \caption{Held-out accuracy per fold and on all 9000 clips.}
+  \label{fig:folds}
+\end{subfigure}
+\caption{The five members of the final ensemble out of fold. (b) The equal-weight ensemble
+(diamonds) beats its best member on every fold, by 2.2--3.8 points.}
+\end{figure}
+
+\subsection{Is every member needed?}
+Table~\ref{tab:loo} removes one member at a time: every four-model subset is worse out of fold.
+Removing F costs most, although it is one of the weakest members alone. Removing the CNN costs least,
+but it was kept: keeping only the two SincNets (submission 15) had cost 1.7 points on the test set.
+
+\begin{table}[t]
+\centering
+\small
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}l cc c@{}}
+\toprule
+ensemble (equal weights) & OOF accuracy & OOF log loss & test labels changed \\
+\midrule
+all five (submission 30, 0.856 / 0.841)        & \best{0.9429} & 0.2384 & --- \\
+without A. CNN                         & 0.9410 & \best{0.2326} & 101 \\
+without B. CNN + transformer           & 0.9396 & 0.2425 & 115 \\
+without C. SincNet                     & 0.9371 & 0.2436 & 95 \\
+without D. SincNet + attention         & 0.9370 & 0.2481 & 123 \\
+without F. Fisher network (submission 24, 0.853 / 0.840) & 0.9338 & 0.2359 & 161 \\
+\bottomrule
+\end{tabular}}
+\caption{Leave-one-member-out. ``Test labels changed'' counts the test clips whose label differs
+from submission 30.}
+\label{tab:loo}
+\end{table}

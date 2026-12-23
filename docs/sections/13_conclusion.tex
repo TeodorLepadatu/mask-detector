@@ -1,0 +1,24 @@
+% Conclusion
+%=====================================================================================
+\section{Conclusion}
+%=====================================================================================
+
+With no pretrained models and no extra data, the project was a sequence of answers to six problems
+(Table~\ref{tab:problems}). Mixup, SWA and 5 fold models ended the overfitting. The test recordings
+differ from the labelled ones in a way that looks like a mask; augmentation helped a little, and
+learning from the unlabelled test audio (AdaBN, pseudo-labels, DANN) helped more. Spectrograms, the
+raw waveform and Fisher vectors make different mistakes, and their average beats the best model by 3.2
+points out of fold. Finally, finding consecutive clips and the speakers, and removing each speaker's
+bias, took the score from 0.856 to 0.911 public, and from 0.841 to 0.898 on the private part that
+decided the final ranking, where the project finished 2nd. That last step relies on how this test set
+was collected, not on a better detector: for a single clip of an unknown speaker, the accuracy to
+expect is that of the five-model ensemble, about 0.84. Out-of-fold scores never showed the main problem, the bias
+of new voices; a validation on speakers the models have never heard did, and it is the natural way to
+evaluate any further model.
+
+\paragraph{Code.} All code, notebooks and submission files are in the repository
+\url{https://github.com/TeodorLepadatu/mask-detector}. Every try is one Python script in \code{scripts/} (\code{try01\_\ldots} to
+\code{try32\_\ldots}), written with PyTorch, NumPy and scikit-learn, with comments explaining each step;
+the notebooks they were run in are in \code{notebooks/} and every submission file in
+\code{submissions/}. \code{scripts/README.md} lists what each script writes and needs, and the order
+in which to run them to reproduce the final submission (about 64 hours on a GTX~1650 laptop GPU).

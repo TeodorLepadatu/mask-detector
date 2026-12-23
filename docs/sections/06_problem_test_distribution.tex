@@ -1,0 +1,254 @@
+% Problem 2 again: learning the test distribution (submissions 16-30)
+%=====================================================================================
+\section{Learning from the unlabelled test audio (submissions 16--30)}
+\label{sec:p4}
+\label{sec:testaudio}
+%=====================================================================================
+
+\paragraph{The problem.} Augmentation can only imitate other recordings. The 3000 test clips
+\emph{are} the other recordings, and their audio may be used; only their labels are unknown. From
+submission 16 on, the aim was to learn the test distribution from the unlabelled test clips
+themselves (Problem 2), with three tools from the lightest to the strongest: AdaBN, pseudo-labels and
+DANN. A fifth member of a different kind came last.
+
+\subsection{The submissions}
+\begin{itemize}
+  \item \textbf{Submission 16} (try 12, \textbf{0.836}). Submission 14 with AdaBN, no retraining:
+  +0.6 points.
+  \item \textbf{Submission 17} (try 17, \textbf{0.843}). Member D retrained with the 828 test clips the
+  ensemble was surest about, with its labels: +0.7 points.
+  \item \textbf{Submission 18} (try 18, \textbf{0.834}). The same for C. C improved out of fold, but the
+  score fell: C and D had learned the same answers, so their mistakes became more alike. Not kept.
+  \item \textbf{Submission 19} (try 21, \textbf{0.840}). The ensemble called 59\% of the test clips
+  masked, so the decision threshold was raised from 0.5 to 0.53. Worse: the excess was not one global
+  bias but came from particular speakers (Problem 5). The threshold stayed at 0.5.
+  \item \textbf{Submissions 20, 21} (tries 22, 23, \textbf{0.844 / 0.852}). DANN fine-tuning for D, then
+  for C: +0.8 points for C, the largest step of this phase.
+  \item \textbf{Submissions 22, 23} (try 24, \textbf{0.850 / 0.850}). DANN for B, then A. No gain; not
+  kept.
+  \item \textbf{Submission 24} (try 25, \textbf{0.853}). B fine-tuned with pseudo-labels and DANN
+  together: kept.
+  \item \textbf{Submissions 25, 26} (tries 26, 27, \textbf{0.850 / 0.847}). The same for A and for C.
+  Both lower; A stays original and C keeps DANN alone.
+  \item \textbf{Submission 28} (try 29, \textbf{0.850}). A fifth member, F: Fisher vectors with an SVM,
+  at half weight. Its mistakes correlate only 0.16--0.18 with the others', but the score did not move.
+  \item \textbf{Submissions 29, 30} (try 30, \textbf{0.853 / 0.856}). F with a small neural network
+  instead of the SVM, trained with pseudo-labels and DANN; at half and at full weight. Submission 30,
+  five members with equal weights, is the best public score of the detector itself (0.841 private).
+\end{itemize}
+
+\subsection{The tricks}
+
+\paragraph{AdaBN.}
+\label{sec:adabn}
+Most layers of the networks are followed by \emph{BatchNorm}. During training, BatchNorm keeps track
+of the average and the spread of each internal feature over the training clips, and rescales the
+feature so that it has average 0 and spread 1 before the next layer; the next layer is trained on
+features at exactly that scale. The test recordings, with other microphones and voices, produce
+features at slightly different levels, so with the stored training statistics they are normalised
+wrongly, and every later layer sees inputs it was not trained on. AdaBN (adaptive batch normalisation)
+simply measures those averages and spreads again on the 3000 test clips and uses them instead: a copy
+of the model is run once over the test clips, without augmentation, and every BatchNorm layer replaces
+its stored statistics. No weight changes and no label is used; it takes a few seconds. For the models
+trained with mixup and SWA it \emph{lowers} the share of test clips called masked by 1.5--3 points,
+towards the 51\% of the labelled data (Figure~\ref{fig:adabn}, Table~\ref{tab:adabn}): part of the
+excess ``masks'' came from the test recordings' weaker high frequencies. The early-stopped CNN of try 4
+moved the wrong way, which is why AdaBN was not trusted earlier.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.8\textwidth]{adabn_mask_fraction.pdf}
+\caption{Share of the 3000 test clips predicted as masked, with TTA (circles) and with TTA after AdaBN
+(squares). Dashed line: share of masked clips in the labelled data.}
+\label{fig:adabn}
+\end{figure}
+
+\begin{table}[t]
+\centering
+\small
+\begin{tabular}{@{}l ccc@{}}
+\toprule
+model & masked, TTA & masked, TTA + AdaBN & test labels changed \\
+\midrule
+CNN, early stopping (try 4)          & 60.1\% & 65.4\% & 218 \\
+CNN + transformer, early stop.\ (try 5) & 63.8\% & 62.1\% & 141 \\
+SincNet, early stopping (try 6)      & 60.6\% & 57.4\% & 173 \\
+SincNet, single model, SWA (try 10)  & 60.9\% & 57.6\% & 138 \\
+A. CNN, SWA (try 8)                  & 59.9\% & 58.4\% & 61 \\
+B. CNN + transformer, SWA (try 9)    & 61.8\% & 60.1\% & 71 \\
+C. SincNet, SWA (try 7b)             & 58.0\% & 54.9\% & 115 \\
+D. SincNet + attention, SWA (try 11) & 57.0\% & 54.8\% & 135 \\
+\midrule
+ensemble A + B + C + D (sub.\ 14 $\to$ 16) & 60.6\% & 58.5\% & 79 \\
+\bottomrule
+\end{tabular}
+\caption{AdaBN on the test set. ``Test labels changed'' counts the test clips whose predicted label
+differs with and without AdaBN.}
+\label{tab:adabn}
+\end{table}
+
+\paragraph{Pseudo-labels.}
+\label{sec:pseudo}
+No labelled clip shows what the \emph{test} speakers sound like with and without a mask. But the
+ensemble is very sure about some test clips (probability above 0.85 or below 0.15), and on labelled
+clips it is right 99.4--99.6\% of the time when it is that sure (only after this find I have decided to take the risk and do this anyway). Those test clips are added to the
+training data with the ensemble's answer, so the model hears the test voices and microphones in both
+classes. There are always more confident \emph{mask} clips, and training on that imbalance would
+reinforce the bias, so the same number of clips is kept from each class (Table~\ref{tab:pseudo}). The
+labels were recomputed whenever the ensemble had improved. Using this trick, I am trying to teach the model what the test distribution looks like (because of the OOD problem), without ever seeing the true labels.
+
+\begin{table}[!ht]
+\centering
+\small
+\begin{tabular}{@{}l ccc l@{}}
+\toprule
+labels from & mask / no mask & kept & OOF accuracy & used for \\
+\midrule
+submission 16 & 642 / 414 & 828  & 99.6\% & D (try 17), C (try 18) \\
+submission 21 & 738 / 469 & 938  & 99.5\% & B (try 25) \\
+submission 24 & 752 / 544 & 1088 & 99.4\% & A, C, F (tries 26, 27, 29, 30) \\
+\bottomrule
+\end{tabular}
+\caption{Pseudo-labelled test clips: confident clips per class, and clips kept after balancing. ``OOF
+accuracy'': how often the same ensemble is right on labelled clips it is equally sure about.}
+\label{tab:pseudo}
+\end{table}
+
+\paragraph{A different decision threshold (submission 19).} If the ensemble calls too many clips
+masked, move the border. The threshold that maximised the OOF accuracy was 0.53
+(Figure~\ref{fig:threshold}), but it lowered the public score, because the excess ``masks'' are
+concentrated in some speakers (I think); Section~\ref{sec:recordings} moves the border per speaker instead.
+
+\paragraph{Domain-adversarial training (DANN).}
+\label{sec:dann}
+A network can be seen as two parts: a feature extractor (everything up to the last pooled vector,
+the \emph{embedding}) and a classifier on top that decides mask or no mask. DANN adds a second, small
+classifier on the same embedding, the \emph{domain classifier}, whose task is to tell whether a clip
+comes from the labelled set or from the test set. It is trained normally, and gets better and better at
+telling the two sets apart. Between it and the feature extractor sits a \emph{gradient reversal layer}:
+going forward it does nothing, but when the training signal flows back from the domain classifier into
+the feature extractor, its sign is flipped. So the feature extractor is pushed to make the domain
+classifier \emph{fail}, while the mask classifier still pulls it towards features that detect masks.
+The two forces settle on features that are useful for masks but look the same for labelled and test
+clips. \emph{Why:} whatever tells the two sets apart is a property of the recordings (microphones,
+rooms, voices), not of masks, so removing it should make the mask decision transfer to the test set.
+Unlike pseudo-labels, it uses all 3000 test clips and cannot learn wrong answers, because it never
+uses a guessed label. In practice each training step uses 64 labelled clips for the mask loss and 16
+labelled plus 16 test clips for the domain loss. The reversal starts at zero and grows slowly, because
+at first the domain classifier is random and its signal is noise. Members A--D are fine-tuned this way
+for 30 epochs from their trained weights (to basically make them forget any differences between distributions); member F is trained with it from scratch
+(Figure~\ref{fig:dann}).
+
+\paragraph{The domain-gap probe.} After a network is finished, a new, simple classifier (logistic
+regression) tries to tell held-out labelled clips from test clips using the network's features. Its AUC
+says how different the two sets still look to that network. DANN lowered it for every member, most for
+the SincNets (0.85 $\to$ 0.72; Figures~\ref{fig:gap} and~\ref{fig:ood}c).
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.75\textwidth]{domain_gap.pdf}
+\caption{Domain gap of members A--D before and after fine-tuning (probe AUC, mean of 5 folds).}
+\label{fig:gap}
+\end{figure}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.9\textwidth]{sincnet_long_dann_training.jpg}
+\caption{DANN fine-tuning of member C. Left: the share of clips the domain classifier assigns to the
+right set falls towards 50\%. Middle: held-out accuracy per epoch. Right: domain gap per fold before
+and after.}
+\label{fig:dann}
+\end{figure}
+
+\paragraph{Results of the adaptation.} Table~\ref{tab:adapt} lists every adaptation in order. DANN
+narrowed the gap of every member without hurting it on labelled clips, and helped most where the gap
+was largest (the SincNets). Pseudo-labels helped D and B, but not C or A: they give a model the
+ensemble's own opinion, and the more members learn it, the more alike they become. Each step is small
+(1--7 of 900 clips); the trend over all kept steps, 0.836 $\to$ 0.853, is more convincing. The private
+scores (last column) confirm the trend (0.831 $\to$ 0.840) but not every single decision: adapting A
+(submission 25), dropped on its public score, was the best of these steps on the private part
+(0.844).
+
+\begin{table}[!ht]
+\centering
+\footnotesize
+\setlength{\tabcolsep}{3pt}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}c l l cc c c c c@{}}
+\toprule
+try & member & method & OOF before & OOF after & domain gap & sub. & public & private \\
+\midrule
+17 & D & pseudo-labels, from scratch  & 0.9069 & 0.9096 & ---               & 16 $\to$ 17 & 0.836 $\to$ \best{0.843} & 0.831 $\to$ 0.836 \\
+18 & C & pseudo-labels, from scratch  & 0.9000 & 0.9101 & ---               & 17 $\to$ 18 & 0.843 $\to$ 0.834 & 0.836 $\to$ 0.830 \\
+22 & D & DANN (and pseudo-labels)     & 0.9096 & 0.9110 & 0.838 $\to$ 0.716 & 17 $\to$ 20 & 0.843 $\to$ \best{0.844} & 0.836 $\to$ 0.835 \\
+23 & C & DANN                         & 0.9000 & 0.9010 & 0.852 $\to$ 0.720 & 20 $\to$ 21 & 0.844 $\to$ \best{0.852} & 0.835 $\to$ 0.840 \\
+24 & B & DANN                         & 0.8870 & 0.8823 & 0.778 $\to$ 0.682 & 21 $\to$ 22 & 0.852 $\to$ 0.850 & 0.840 $\to$ 0.839 \\
+24 & A & DANN                         & 0.8630 & 0.8586 & 0.714 $\to$ 0.695 & 22 $\to$ 23 & 0.850 $\to$ 0.850 & 0.839 $\to$ 0.837 \\
+25 & B & pseudo-labels + DANN         & 0.8870 & 0.8820 & 0.782 $\to$ 0.662 & 21 $\to$ 24 & 0.852 $\to$ \best{0.853} & 0.840 $\to$ 0.840 \\
+26 & A & pseudo-labels + DANN         & 0.8630 & 0.8573 & 0.713 $\to$ 0.696 & 24 $\to$ 25 & 0.853 $\to$ 0.850 & 0.840 $\to$ 0.844 \\
+27 & C & pseudo-labels + DANN         & 0.9000 & 0.8983 & 0.854 $\to$ 0.720 & 25 $\to$ 26 & 0.850 $\to$ 0.847 & 0.844 $\to$ 0.838 \\
+\bottomrule
+\end{tabular}}
+\caption{Adapting members A--D to the test audio. Each row replaces one member of the ensemble; bold
+public scores are the steps that were kept (chosen on the public score; the private score was not
+visible).}
+\label{tab:adapt}
+\end{table}
+
+\subsection{The tricks: member F, Fisher vectors}
+\label{sec:fisher}
+\paragraph{Why a fifth, different member.} Members A--D form two pairs that make nearly the same
+predictions: on the test set A and B correlate at 0.90, C and D at 0.95. Better versions of the same
+four models cannot fix a clip that both pairs get wrong. Fisher vectors work very differently from the
+networks.
+
+\paragraph{Frame features.} Every 10~ms, the spectrum of a short frame is summed into 40 bands of
+\emph{equal} width (so 3--8~kHz, where the mask acts, keeps its detail, unlike on the mel scale), the
+clip's average level is removed, and the shape of the frame's spectrum is summarised by 24 cepstral
+numbers, plus 24 more for how they change over time (Section~\ref{sec:audio}). Frames more than 30~dB
+below the clip's loudest frame are left out, because they describe the room rather than the voice. A
+clip becomes a set of about 100 points with 48 numbers each.
+
+\paragraph{The dictionary of typical sounds and the Fisher vector.} A classifier needs one fixed-size
+vector per clip, but a clip is a sequence of different sounds, and simply averaging its frames would
+blur an ``s'' and an ``a'' together. Fisher vectors solve this in two steps.
+\begin{enumerate}
+  \item \textbf{A dictionary of typical sounds.} From 150\,000 frames of the labelled clips, without
+  their labels, a Gaussian mixture model learns 64 ``typical sounds'': 64 clouds of points, each with
+  a centre (the typical frame) and a spread per feature. Each cloud roughly corresponds to a kind of
+  speech sound (a vowel region, a fricative, a pause).
+  \item \textbf{How this clip differs from the dictionary.} Every frame of a clip is assigned, softly,
+  to the clouds it resembles. For each cloud, the clip's frames assigned to it are compared with the
+  cloud: how far their average lies from the cloud's centre, and whether they are more or less spread
+  out than the cloud, for each of the 48 features. These differences, for all 64 clouds, form the
+  Fisher vector: $2 \times 64 \times 48 = 6144$ numbers.
+\end{enumerate}
+The vector is then normalised (square root of every number with its sign kept, then scaled to unit
+length), and the labelled and test vectors are centred separately, the idea of AdaBN applied to this
+input. Three dictionaries with different random starts are used and their classifiers averaged.
+\emph{Why:} a mask changes every speech sound a little in the same direction, and the Fisher vector
+compares like with like: the clip's ``a'' with the typical ``a'', its ``s'' with the typical ``s''. The
+result is a classical, non-neural description of the clip, so its mistakes differ from those of the
+networks. Figure~\ref{fig:fisher} shows what the dictionary says about masks: for most sounds, masked
+clips have relatively more energy below about 3.5~kHz and less above it.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.85\textwidth]{fisher_vector_dictionary.png}
+\caption{The dictionary of member F. Left: average spectrum of each of the 64 sound groups, from dull
+(bottom) to bright (top). Right: difference between masked and unmasked clips within each group (blue:
+quieter with a mask, orange: louder).}
+\label{fig:fisher}
+\end{figure}
+
+\paragraph{The SVM (try 29) and the Fisher network (try 30).} An SVM draws the border between the
+classes with the widest possible margin, which works well with many features and few examples; an RBF
+kernel lets the border curve. Try 30 replaced it with a small neural network (two hidden layers of
+1024, heavy dropout). It is the better classifier here (0.874 against 0.850 out of fold, both without
+test audio), and unlike an SVM it can be trained with mixup, pseudo-labels and DANN.
+
+\paragraph{What these submissions taught.} Learning from the test audio raised the score from 0.830
+to 0.856, and every network's features moved closer to the test distribution (Figure~\ref{fig:ood}c).
+But models of the same kinds, tested on labelled speakers they had never heard, still reached only
+about 75\% (Figure~\ref{fig:unseenspeakers}): the remaining errors are concentrated in particular
+voices, which the next section addresses.

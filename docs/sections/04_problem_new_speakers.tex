@@ -1,0 +1,79 @@
+% Problem 2: new speakers and recordings (submission 4)
+%=====================================================================================
+\section{New speakers and recordings (submission 4)}
+\label{sec:p2}
+%=====================================================================================
+
+\paragraph{The problem.} Submission 3 improved on validation but not on the test set. Try 4 asked
+why, and found Problem 2: the test clips come from other speakers and recordings
+(Figure~\ref{fig:ood}). Its answer was to make the model robust to exactly those differences.
+
+\subsection{The submission}
+\begin{itemize}
+  \item \textbf{Submission 4} (try 4, \textbf{0.759}). 128 mel bands, each clip's loudness removed,
+  augmentation that imitates other microphones and other voices, a milder SpecAugment, 5-fold
+  cross-validation on all 9000 clips with the 5 fold models as the ensemble, and test-time
+  augmentation. \emph{Why:} a model that has met many ``fake'' microphones and voices in training is
+  less surprised by a new real one. OOF 0.846, validation 0.840: local scores fell (training is harder)
+  while the test score rose a little.
+\end{itemize}
+
+\subsection{The tricks}
+
+\paragraph{Adversarial validation (the diagnosis).} To find out whether two sets of clips come from
+the same distribution, train a classifier to tell them apart. If it cannot beat chance (AUC 0.5), they
+are alike; if it can, they differ, and whatever it uses is a property of the recordings, not of masks.
+Train vs.\ validation gave 0.54; labelled vs.\ test 0.96 (Figure~\ref{fig:ood}b).
+
+\paragraph{Removing each clip's loudness.} How loud a clip is depends on the microphone and the
+distance to it, not on the mask, so each clip's average log energy is subtracted before the per-band
+standardisation. This keeps the shape of the spectrum, which carries the mask cue, and throws away one
+number per clip. The spectrogram also got 128 bands (FFT of 1024 samples) for a finer view of the high
+frequencies that a mask damps.
+
+\paragraph{Tilt and EQ augmentation (other microphones).} Every microphone and room acts as a fixed
+equaliser (Section~\ref{sec:audio}): some recordings are brighter, some duller. During training, every
+clip gets its own random gain curve across the mel bands, added to the log-mel image before the
+standardisation. The curve is a straight \emph{tilt} (the low and the high end of the frequency axis
+differ by up to about 4~dB, either way) plus three gentle waves of up to about 1~dB with random
+positions, so it imitates both brighter or duller microphones and bumps in their response. A new
+curve is drawn every time a clip is used. \emph{Why:} the training clips come from few recordings, so
+a network can learn that ``this much energy above 4~kHz'' means \emph{no mask}. After seeing the same
+clips under hundreds of fake microphones, it has to rely on what a mask does \emph{relative} to the
+rest of the spectrum, which survives a change of microphone. That is exactly what differs between the
+labelled and the test recordings (Figure~\ref{fig:maskshift}a).
+
+\paragraph{Frequency warp (other voices).} A longer or shorter vocal tract moves the resonances of
+the voice up or down. Stretching the frequency axis by up to $\pm10\%$ imitates a different speaker (I did not know the test speaker's for now);
+the same resampling also stretches and shifts the clip in time. Figure~\ref{fig:specaug} shows every
+transform. All augmentation runs on the GPU, is redrawn for every clip in every batch, and is used only
+in training.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.85\textwidth]{augmentation_examples.jpg}
+\caption{Spectrogram augmentation from try 4 on, used by members A and B, on two unmasked (top) and
+two masked clips (bottom). Each column is one transform; the last combines all of them, as in
+training.}
+\label{fig:specaug}
+\end{figure}
+
+\paragraph{The fold models are the ensemble.} Instead of refitting, the 5 cross-validation models
+are kept and averaged. \emph{Why:} every model in the ensemble has been scored on clips it never
+trained on, training time halves, and the OOF predictions describe exactly the models that are used.
+
+\paragraph{Test-time augmentation (TTA).}
+\label{sec:tta}
+Augmentation is normally used only in training. TTA uses it at prediction time as well: each test
+clip is predicted not once but in 7 slightly changed versions, and the 7 probabilities are averaged.
+For the spectrogram models the versions are the clip as it is, shifted 40~ms earlier and later, played
+5\% slower and faster, and with the frequency axis stretched by $\pm4\%$; for the waveform models, the
+clip as it is, two shifts and four mild speed changes. All of them lie well inside what the model saw
+in training. With 5 fold models per member, every member's prediction is the average of 35 forward
+passes. \emph{Why:} a prediction that changes when the clip is shifted by 40~ms is partly noise; the
+average of several views keeps what is stable and cancels part of the noise, like asking the same
+question in several slightly different ways. It costs only prediction time, not training.
+
+\paragraph{What this submission taught.} The test score rose only from 0.744 to 0.759: augmentation
+can imitate some of the new recordings, but not the new speakers. The next step was to add models
+that make different mistakes (Problem 4). This was also hinted to me by the requirement that everyone has to submit at least two models, which I had ignored until now.

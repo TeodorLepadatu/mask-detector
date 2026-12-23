@@ -1,0 +1,220 @@
+% Judging clips together: links and speakers (tries 31, 32)
+%=====================================================================================
+\section{Judging clips together: links and speakers (submissions 31--34)}
+\label{sec:recordings}
+%=====================================================================================
+
+\paragraph{The problem.} Until submission 30 every clip was judged on its own (Problem 6), and a new
+voice tilted all its clips one way (Problem 5, Figure~\ref{fig:unseenspeakers}). But the clips are not
+independent: they were cut from longer recordings, and the test set contains about 10 speakers with a
+few hundred clips each. Tries 31 and 32 use this structure. Neither changes a model or uses a test
+label; they change how the ensemble's answers for different clips are combined.
+
+\begin{itemize}
+  \item \textbf{Submission 31} (try 31, \textbf{0.859}). \emph{Links:} some clips directly continue
+  others, and nobody puts on a mask between two consecutive seconds, so linked clips share a label. A
+  matcher trained without labels finds the links, and the predictions of linked clips are combined.
+  +0.3 points: only 18\% of the test clips have a neighbour.
+  \item \textbf{Submission 32} (try 31, \textbf{0.902}). \emph{Speakers:} the test clips are sorted by
+  speaker from their voices, each speaker's tilt is removed, similar clips of the same speaker vote,
+  and the links are applied. +4.3 points.
+  \item \textbf{Submissions 33, 34} (try 32, \textbf{0.910 / 0.911}). The speaker search is random; it
+  is repeated 10 times and averaged (33), and a second round of tilt and votes is added (34).
+\end{itemize}
+
+\subsection{What this step exploits}
+\label{sec:exploit}
+This step does not make the mask detector better; it relies on two properties of how I think the test set was
+collected. Neither involves test labels, extra data or pretrained models, so the rules are kept, but
+without them the method gains nothing, so this was a pretty big gamble, but in the end it paid off.
+\begin{itemize}
+  \item \textbf{The test clips are consecutive pieces of the same recordings.} Where a recording was
+  cut, the wave continues from one clip into the next, so a clip's neighbour is a second opinion
+  about its label.
+  \item \textbf{Every speaker was recorded about half of the time with a mask.} All twelve labelled
+  speakers have 41--67\% masked clips. The method assumes the same for every test speaker: a speaker
+  whose clips are called 91\% \emph{mask} is taken to be judged wrongly. This held here, but cannot be
+  checked without test labels.
+\end{itemize}
+Almost all of the step from 0.856 to 0.911 (private: 0.841 to 0.898) comes from the second property.
+The accuracy of the \emph{detector} on a single clip of a new person is about 0.84--0.86; 0.90--0.91
+is the accuracy on \emph{this} test set, using its structure.
+
+\subsection{Finding consecutive clips}
+\label{sec:links}
+Where a recording was cut, the wave at the end of one clip continues at the start of the next: same
+height, same slope, same vowel (Figure~\ref{fig:joins}). Training pairs come for free: cut any clip at
+a random point, and the sound after the cut truly continues the sound before it. A network learns from
+millions of such cuts, without any label, to recognise a true continuation.
+\begin{itemize}
+  \item \textbf{Stage 1} reads 128~ms on each side of a cut and turns each side into a vector, trained
+  so that each side picks its own partner among all others in a batch. It ranks the true continuation
+  of a held-out cut first among 9000 candidates 91\% of the time.
+  \item \textbf{Stage 2} looks closely at the 20 most likely partners of each clip and may answer
+  ``none'', because most test clips have no continuation in the test set. Its most useful input is
+  linear prediction: the last samples before the join predict the first samples after it, and at a
+  wrong join there is a jump.
+  \item \textbf{Matching}: a clip has at most one successor and one predecessor, so the scores are
+  turned into consistent link probabilities. A comparison of the voices adds a second opinion when a
+  cut falls into a pause.
+\end{itemize}
+The matcher never sees a mask label, so the labels check it: linked labelled clips have the same label
+99.4\% of the time for $p > 0.9$, and the predicted share of real links matches the measured one
+(Table~\ref{tab:links}, Figure~\ref{fig:linkcheck}).
+
+\begin{table}[!ht]
+\centering
+\small
+\begin{tabular}{@{}l ccc cc@{}}
+\toprule
+ & \multicolumn{3}{c}{labelled clips} & \multicolumn{2}{c}{test clips} \\
+\cmidrule(lr){2-4}\cmidrule(lr){5-6}
+link probability & links & same label & real (matcher's estimate) & links & impossible ones \\
+\midrule
+$p > 0.5$  & 5025 & 97.7\% & 95.3\% (96.2\%) & 494 & 27 \\
+$p > 0.9$  & 4447 & 99.4\% & 98.9\% (99.4\%) & 379 & 10 \\
+$p > 0.99$ & 3826 & 99.9\% & 99.8\% (99.9\%) & 307 & 5 \\
+\bottomrule
+\end{tabular}
+\caption{Links found by the matcher. ``Impossible ones'': links found between test clips and labelled
+clips, which cannot be real (other speakers); they estimate the false links among the test links.}
+\label{tab:links}
+\end{table}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.85\textwidth]{clip_links_joins.jpg}
+\caption{Top: three pairs of test clips linked with $p > 0.99$, around the join (blue: end of one
+clip, orange: start of the other). The wave continues across the join. Bottom: the same clips followed
+by a random clip.}
+\label{fig:joins}
+\end{figure}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.85\textwidth]{clip_links_check.png}
+\caption{Left: link probability against the share of real links measured with the labels. Right: test
+clips whose label changes when the links are used.}
+\label{fig:linkcheck}
+\end{figure}
+
+\paragraph{Combining linked clips.} If two clips are surely linked, their evidence is added and the
+surer clip wins; if the link is uncertain, the neighbour counts less. Along a chain of linked clips,
+every clip hears from all the others (belief propagation). On labelled clips thinned to the link
+density of the test set this removes 13\% of the errors; on the test set it changed 100 labels
+(submission 31).
+
+\subsection{Finding the speakers}
+\label{sec:speakers}
+Submission 30 called 91\% of one test speaker's clips \emph{mask}, although every labelled speaker was
+recorded both ways. For that speaker the models hear the voice, not the mask, and links cannot repair
+it, because the neighbours have the same bias. The speakers are not given, so they are found from the
+sound in two steps:
+\begin{enumerate}
+  \item \textbf{Small groups} of about 60 similar-sounding clips ($k$-means on voice descriptions,
+  with linked clips pulled together). Such a group is usually part of one recording.
+  \item \textbf{Joining the groups of one person}, when they differ no more than two recordings of
+  the same labelled speaker do. \emph{Why two steps:} the masked and unmasked recordings of one person
+  sound different, and plain clustering split one man into two ``speakers'' called 18\% and 95\%
+  masked; balancing each half would have broken hundreds of correct answers.
+\end{enumerate}
+The settings were chosen on left-out labelled speakers; about 9 of 10 clips ended up with the right
+person. Seven test speakers were found (Figure~\ref{fig:speakers}, Table~\ref{tab:speakers}).
+
+\subsection{Removing each speaker's tilt}
+For one speaker, the ensemble's answers should form two humps: the masked and the unmasked clips. Two
+bell curves are fitted to them, and that speaker's border between mask and no mask is moved from the
+middle of the scale to the middle between the two humps. Then the 15 most similar clips of the same
+speaker, usually from the same recording, vote, and finally the links are applied. With the tilt still
+present the votes only repeated it; without it they help. \emph{Safety check:} if a found ``speaker''
+were only the masked half of a person, a border through its middle would cut at random; the links
+reveal this, because consecutive clips then often land on opposite sides. The tilt is only removed if
+at least 62\% of a speaker's linked pairs stay together; all seven passed.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.85\textwidth]{clip_links_speakers.png}
+\caption{The seven test speakers found. Left: share of clips called masked by submission 30 (circles)
+and after removing the tilt with votes and links (squares); shaded: range of the twelve labelled
+speakers. Right: each speaker's predictions and their own border (orange).}
+\label{fig:speakers}
+\end{figure}
+
+\begin{table}[!ht]
+\centering
+\small
+\begin{tabular}{@{}r r c c r@{}}
+\toprule
+clips & pitch & called masked: before $\to$ after & linked pairs together & labels changed \\
+\midrule
+600 & 94 Hz  & 58\% $\to$ 55\% & 93\% of 105 & 27 \\
+280 & 111 Hz & 91\% $\to$ 49\% & 75\% of 53  & 118 \\
+547 & 115 Hz & 56\% $\to$ 51\% & 86\% of 70  & 40 \\
+568 & 126 Hz & 58\% $\to$ 54\% & 75\% of 79  & 46 \\
+289 & 213 Hz & 44\% $\to$ 49\% & 76\% of 34  & 28 \\
+389 & 213 Hz & 36\% $\to$ 50\% & 87\% of 45  & 60 \\
+311 & 230 Hz & 47\% $\to$ 50\% & 74\% of 43  & 19 \\
+\bottomrule
+\end{tabular}
+\caption{The test speakers found, and what removing the tilt changes. ``Linked pairs together'': the
+safety check. With the links, 339 labels change against submission 30.}
+\label{tab:speakers}
+\end{table}
+
+\subsection{Testing on speakers the models have never heard}
+\label{sec:unseen}
+The usual folds cannot test any of this: all their speakers are known to the models. With the twelve
+labelled speakers found, a fair test became possible: three kinds of model (a SincNet, a mel CNN and
+the Fisher-vector SVM) were trained without three of the speakers and tested on them, for three groups
+of three. The whole procedure was then run on the unseen speakers, thinned to the link density of the
+test set (Table~\ref{tab:unseen}). It also showed why links alone helped little: on new speakers the
+surer of two linked clips is often wrong, because a tilted speaker's clips are wrong \emph{and} sure.
+Removing the tilt first is what makes links and votes work.
+
+\begin{table}[!ht]
+\centering
+\small
+\begin{tabular}{@{}l c c@{}}
+\toprule
+nine unseen speakers, average of 24 samples & accuracy & gain (worst to best sample) \\
+\midrule
+ensemble of the three models                               & 0.746 & \\
++ links (as submission 31)                                 & 0.756 & $+1.0$ ($-0.5$ to $+2.1$) \\
++ tilt removed                                             & 0.761 & $+1.5$ ($-1.9$ to $+4.1$) \\
++ tilt removed and votes                                   & 0.771 & $+2.5$ ($-0.6$ to $+5.9$) \\
++ tilt removed, votes and links (as submission 32)         & \best{0.781} & $\mathbf{+3.4}$ ($+0.3$ to $+8.2$) \\
+the same, if the true speakers were known                  & 0.799 & $+5.2$ \\
+\bottomrule
+\end{tabular}
+\caption{The procedure on labelled speakers that the models never heard.}
+\label{tab:unseen}
+\end{table}
+
+\subsection{Repeating the speaker search}
+\label{sec:searches}
+The speaker search is random, and two runs disagree on 30--40 test clips; on unseen labelled speakers
+one search scored up to 2 points better or worse than another. Try 32 trains nothing: it repeats the
+search 10 times and averages what each run concludes about every clip, so a clip changes only if most
+runs agree (submission 33). Submission 34 adds a second round of tilt removal and votes before the
+links, which mostly adds votes from similar clips with better predictions as voters; the links are
+applied only once, since counting them twice hurt the labelled clips. On unseen speakers, averaging
+gained $+0.1$ point with a smaller spread, and the second round $+0.4$. Four other ideas were tested
+the same way and dropped, among them a classifier per speaker ($-2$ to $-4$ points: it learns the
+differences between recordings, not the mask).
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.85\textwidth]{speaker_searches.png}
+\caption{Ten speaker searches on the test clips. Left: for the 102 clips on which single searches
+disagree, the share of searches that call the clip masked. Right: how many labels of each search, and
+of submissions 33 and 34, differ from submission 32.}
+\label{fig:searches}
+\end{figure}
+
+\paragraph{Result.} Submission 32 scored \best{0.902}, 42 public clips more than submission 30; a
+third of its 339 changed labels belong to the speaker called 91\% masked. Submission 33 changed 71
+labels against 32 and scored 0.910; submission 34 changed 127 and scored \best{0.911}, the best public
+score. The private part confirms the step: links +0.9, speakers +3.6 and the averaged searches +1.1
+points (0.841 $\to$ 0.850 $\to$ 0.886 $\to$ \best{0.898}). Only the second round did not hold up:
+submission 34 is 0.1 points below 33 on the private part (3 of 2100 clips), in line with its small,
+uncertain gain on unseen speakers.

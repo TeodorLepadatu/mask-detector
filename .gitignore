@@ -224,3 +224,11 @@ __marimo__/
 
 # Claude
 .claude
+# LaTeX build files
+docs/*.aux
+docs/*.fdb_latexmk
+docs/*.fls
+docs/*.out
+docs/*.toc
+docs/*.synctex.gz
+docs/*.log

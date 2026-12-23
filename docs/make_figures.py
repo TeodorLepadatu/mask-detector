@@ -12,6 +12,7 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
+from PIL import Image
 
 ROOT = Path(__file__).resolve().parents[1]
 FIGURES = ROOT / "docs" / "figures"
@@ -66,28 +67,33 @@ def load(name):
 final_oof_members = np.stack([load(file)[oof] for _, file, oof, _ in FINAL])       # (5, 9000)
 final_test_members = np.stack([load(file)[test] for _, file, _, test in FINAL])    # (5, 3000)
 
-# 1. public leaderboard score of every submission (there is no submission 27)
+# 1. public and private leaderboard score of every submission (there is no submission 27)
 scores = {1: 0.757, 2: 0.730, 3: 0.744, 4: 0.759, 5: 0.770, 6: 0.800, 7: 0.782, 8: 0.803, 9: 0.814,
           10: 0.813, 11: 0.820, 12: 0.768, 13: 0.813, 14: 0.830, 15: 0.813, 16: 0.836, 17: 0.843,
           18: 0.834, 19: 0.840, 20: 0.844, 21: 0.852, 22: 0.850, 23: 0.850, 24: 0.853, 25: 0.850,
-          26: 0.847, 28: 0.850, 29: 0.853, 30: 0.856, 31: 0.859, 32: 0.902}
-one_architecture = {1, 2, 3, 4, 7, 9, 12, 13}
-numbers, values = np.array(list(scores)), np.array(list(scores.values()))
+          26: 0.847, 28: 0.850, 29: 0.853, 30: 0.856, 31: 0.859, 32: 0.902,
+          33: 0.910, 34: 0.911}
+private = {1: 0.750, 2: 0.736, 3: 0.780, 4: 0.781, 5: 0.780, 6: 0.802, 7: 0.786, 8: 0.807, 9: 0.815,
+           10: 0.817, 11: 0.812, 12: 0.735, 13: 0.812, 14: 0.828, 15: 0.822, 16: 0.831, 17: 0.836,
+           18: 0.830, 19: 0.836, 20: 0.835, 21: 0.840, 22: 0.839, 23: 0.837, 24: 0.840, 25: 0.844,
+           26: 0.838, 28: 0.840, 29: 0.840, 30: 0.841, 31: 0.850, 32: 0.886,
+           33: 0.898, 34: 0.896}
+numbers = np.array(list(scores))
 figure, axis = plt.subplots(figsize=(6.4, 2.8), constrained_layout=True)
-axis.plot(numbers, values, color="#c9c9c9", linewidth=1, zorder=1)
-for flag, color, marker, name in ((True, MEMBER_COLORS[0], "o", "one architecture"),
-                                  (False, MEMBER_COLORS[1], "s", "ensemble of architectures")):
-    chosen = np.array([(number in one_architecture) == flag for number in numbers])
-    axis.scatter(numbers[chosen], values[chosen], s=30, color=color, marker=marker,
-                 edgecolors="white", linewidths=1, zorder=2, label=name)
-for number, text, offset in ((16, "0.836\nAdaBN", (24, -30)), (21, "0.852\nDANN", (-8, 5)),
-                             (30, "0.856\nFisher", (-6, 5)), (32, "0.902\nspeakers", (-8, -26))):
+for table, color, marker, name in ((scores, MEMBER_COLORS[0], "o", "public (900 clips)"),
+                                   (private, MEMBER_COLORS[1], "s", "private (2100 clips)")):
+    values = np.array([table[number] for number in numbers])
+    axis.plot(numbers, values, color=color, linewidth=1, alpha=0.5, zorder=1)
+    axis.scatter(numbers, values, s=24, color=color, marker=marker, edgecolors="white",
+                 linewidths=1, zorder=2, label=name)
+for number, text, offset in ((16, "AdaBN", (0, 8)), (21, "DANN", (0, 8)),
+                             (30, "Fisher", (0, 8)), (33, "speakers", (-14, 8))):
     axis.annotate(text, (number, scores[number]), xytext=offset, textcoords="offset points",
                   ha="center", color=TEXT, fontsize=7.5)
-axis.set_xticks(np.arange(2, 33, 2))
+axis.set_xticks(np.arange(2, 35, 2))
 axis.set_xlabel("submission")
-axis.set_ylabel("public test accuracy")
-axis.set_ylim(0.72, 0.915)
+axis.set_ylabel("test accuracy")
+axis.set_ylim(0.72, 0.93)
 axis.grid(True, axis="y")
 axis.legend(loc="lower right")
 figure.savefig(FIGURES / "leaderboard.pdf")
@@ -340,5 +346,6 @@ figure.savefig(FIGURES / "fisher_weight.pdf")
 for name in ("sincnet_long_dann_training.png", "fisher_vector_dictionary.png", "clip_links_joins.png",
              "clip_links_check.png", "clip_links_speakers.png"):
     shutil.copyfile(OUTPUT / name, FIGURES / name)
+    Image.open(OUTPUT / name).convert("RGB").save(FIGURES / name.replace(".png", ".jpg"), quality=92)   # used by the report
 
 print("\nwrote", *sorted(p.name for p in FIGURES.glob("*.pdf")))

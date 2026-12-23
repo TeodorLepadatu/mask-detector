@@ -2,7 +2,9 @@
 
 One plain Python script per try. Each starts with a one-line summary of the try and the command that runs it. The code is explained by short comments next to the lines they describe.
 
-The notebooks the tries were run in are in [`notebooks/`](../notebooks/), with their outputs. Every submission file is in [`submissions/`](../submissions/), and that is where the scripts and notebooks write them. Below the list of scripts, this file explains [what each submission tried to solve](#what-each-submission-tried-to-solve) and [how the tricks work](#the-tricks-and-how-they-work). The formulas and all the numbers are in [`docs/submissions.md`](../docs/submissions.md).
+The notebooks the tries were run in are in [`notebooks/`](../notebooks/), with their outputs. Every submission file is in [`submissions/`](../submissions/), and that is where the scripts and notebooks write them. Below the list of scripts, this file explains [what each submission tried to solve](#what-each-submission-tried-to-solve) and [how the tricks work](#the-tricks-and-how-they-work). The formulas and all the numbers, including the private leaderboard scores, are in [`docs/submissions.md`](../docs/submissions.md).
+
+**Final result: 2nd place**, private score 0.898 (submission 33; public 0.910). Scores below are public ones, because those were the only ones visible when each decision was taken.
 
 Run a script from the repository root (or any folder inside it), with the CUDA build of PyTorch from `requirements.txt`:
 
@@ -195,13 +197,14 @@ Public scores are measured on about 900 test clips, so differences under 1–2 p
 
 **Submission 32** (try 31, 0.902)
 - *Problem:* the models are biased by voices they have never heard: one test speaker was called 91% masked. Every labelled speaker was recorded about half of the time with a mask, so that is the voice, not the mask.
-- *Used:* the test clips are sorted by **speaker** from their voices; each speaker's **tilt** is removed (his border between mask and no mask is moved to the middle of his own clips); the 15 most similar clips of the same speaker give **votes**; the links are applied; a **safety check** skips speakers whose correction would split linked clips.
+- *Used:* the test clips are sorted by **speaker** from their voices; each speaker's **tilt** is removed (their border between mask and no mask is moved to the middle of their own clips); the 15 most similar clips of the same speaker give **votes**; the links are applied; a **safety check** skips speakers whose correction would split linked clips.
 - *Result:* +4.6 points. It relies on how the test set was collected (many clips per speaker and recording), not on a better detector: for one clip of an unknown person, 0.856 is the accuracy to expect.
 
 **Submissions 33 and 34** (try 32, 0.910 / 0.911)
 - *Problem:* the speaker search is random; two runs disagree on 30–40 test clips, so submission 32's score was partly the luck of one search.
 - *Used:* 33 = the search repeated 10 times and the corrected predictions **averaged** before the links; 34 = the same plus a **second round** of tilt and votes before the links.
-- *Why:* both were tested first on labelled speakers the models had never heard (**unseen-speaker test**): +0.1 and +0.4 points, in the order the public scores later showed.
+- *Why:* both were tested first on labelled speakers the models had never heard (**unseen-speaker test**): +0.1 and +0.4 points.
+- *Result:* public 0.910 and 0.911, private 0.898 and 0.896: the averaging held up, the second round did not (3 of 2100 clips).
 
 ---
 

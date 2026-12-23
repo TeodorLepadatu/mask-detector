@@ -1,0 +1,80 @@
+% Results on the validation set
+%=====================================================================================
+\section{Results on the validation set}
+\label{sec:validation}
+%=====================================================================================
+
+Table~\ref{tab:validation} and Figure~\ref{fig:validation} give accuracy, precision, recall and F1
+of the \emph{mask} class on the 1000 \code{validation.txt} clips, each predicted by the fold model
+that did not train on it. Tries 1--3 saved no predictions (Table~\ref{tab:cnn-configs}), and AdaBN
+only changes test predictions.
+
+\begin{table}[t]
+\centering
+\small
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}l cccc cc@{}}
+\toprule
+model (validation.txt, 1000 clips) & accuracy & precision & recall & F1 & public & private \\
+\midrule
+CNN, early stopping (try 4)            & 0.840 & 0.840 & 0.862 & 0.851 & 0.759 & 0.781 \\
+CNN + transformer, early stop.\ (try 5) & 0.830 & 0.815 & 0.877 & 0.845 & --- & --- \\
+SincNet, single run (try 6)$^*$         & 0.865 & 0.863 & 0.885 & 0.874 & 0.782 & 0.786 \\
+SincNet, single, SWA (try 10)           & 0.898 & 0.879 & 0.936 & 0.906 & 0.768 & 0.735 \\
+A. CNN, SWA (try 8)                     & 0.852 & 0.851 & 0.873 & 0.862 & --- & --- \\
+B. CNN + transformer, SWA (try 9)       & 0.869 & 0.858 & 0.902 & 0.879 & --- & --- \\
+C. SincNet, SWA (try 7b)                & 0.899 & 0.885 & 0.930 & 0.907 & 0.814 & 0.815 \\
+D. SincNet + attention, SWA (try 11)    & 0.895 & 0.894 & 0.909 & 0.901 & 0.813 & 0.812 \\
+\midrule
+sub.\ 5: try 4 CNN + try 5 transformer  & 0.854 & 0.841 & 0.892 & 0.866 & 0.770 & 0.780 \\
+sub.\ 6: tries 4 + 5 + try 6 SincNet$^*$ & 0.892 & 0.871 & 0.934 & 0.901 & 0.800 & 0.802 \\
+sub.\ 8: tries 4 + 5 + C                & 0.891 & 0.875 & 0.926 & 0.900 & 0.803 & 0.807 \\
+sub.\ 10: A + try 5 + C                 & 0.901 & 0.891 & 0.926 & 0.908 & 0.813 & 0.817 \\
+sub.\ 11: A + B + C                     & 0.910 & 0.901 & 0.932 & 0.916 & 0.820 & 0.812 \\
+sub.\ 15: C + D                         & 0.900 & 0.893 & 0.921 & 0.907 & 0.813 & 0.822 \\
+sub.\ 14 / 16: A + B + C + D            & 0.920 & 0.910 & 0.941 & 0.926 & 0.830 / 0.836 & 0.828 / 0.831 \\
+\midrule
+D, pseudo-labels (try 17)               & 0.912 & 0.894 & 0.945 & 0.919 & 0.818$^\dagger$ & 0.826$^\dagger$ \\
+D, pseudo-labels + DANN (try 22)        & 0.912 & 0.889 & 0.953 & 0.920 & --- & --- \\
+C, DANN (try 23)                        & 0.897 & 0.882 & 0.930 & 0.905 & --- & --- \\
+B, pseudo-labels + DANN (try 25)        & 0.869 & 0.860 & 0.898 & 0.879 & --- & --- \\
+F, Fisher vectors + SVM (try 29)        & 0.831 & 0.839 & 0.841 & 0.840 & --- & --- \\
+F, Fisher vectors + network (try 30)    & 0.842 & 0.856 & 0.843 & 0.849 & --- & --- \\
+\midrule
+sub.\ 17: D with pseudo-labels          & 0.924 & 0.911 & 0.949 & 0.929 & 0.843 & 0.836 \\
+sub.\ 21: + DANN for C and D            & 0.926 & 0.911 & 0.953 & 0.931 & 0.852 & 0.840 \\
+sub.\ 24: + B adapted                   & 0.922 & 0.905 & 0.953 & 0.928 & 0.853 & 0.840 \\
+sub.\ 28: + F (SVM), weight $\tfrac12$  & 0.930 & 0.916 & 0.955 & 0.935 & 0.850 & 0.840 \\
+sub.\ 30: + F (network), weight 1 (final) & \best{0.932} & \best{0.918} & \best{0.956} & \best{0.937} & \best{0.856} & \best{0.841} \\
+\bottomrule
+\end{tabular}}
+\caption{Validation-set results, threshold 0.5, with TTA. Precision, recall and F1 refer to
+the \emph{mask} class. $^*$Try 6 kept the epoch with the lowest \code{validation.txt} loss,
+so its scores are optimistic. Try 10 trained on \code{train.txt} only; all other models are
+5-fold, scored on the validation clips each fold held out. $^\dagger$With AdaBN.}
+\label{tab:validation}
+\end{table}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.85\textwidth]{validation_metrics.pdf}
+\caption{The scores of Table~\ref{tab:validation}. Single architectures (circles), and
+ensembles of architectures (diamonds).}
+\label{fig:validation}
+\end{figure}
+
+\paragraph{Observations.}
+\begin{itemize}
+  \item \textbf{Recall is higher than precision} for members A--D and every ensemble: they call a clip
+  ``mask'' more readily than ``no mask'', a bias that is much stronger on the test set
+  (Figure~\ref{fig:maskshift}). Member F is the exception, which helps the ensemble.
+  \item \textbf{The waveform models are the strongest single models} (F1 0.90--0.92 against
+  0.85--0.88 for the spectrogram models).
+  \item \textbf{Mixup and SWA improve every architecture} (F1 0.851 $\to$ 0.862 for the CNN, 0.845
+  $\to$ 0.879 for the transformer, 0.874 $\to$ 0.907 for the SincNet).
+  \item \textbf{Almost every ensemble beats its best member}, and the final five-model ensemble is best
+  on all four metrics (F1 0.937), although F is one of the weakest models alone.
+  \item \textbf{The validation set does not rank the test scores reliably} (Problem 3): try 10's single
+  SincNet matches the 5-fold SincNet on validation but is 4.6 points worse on the public and 8.0 on the
+  private test set.
+\end{itemize}

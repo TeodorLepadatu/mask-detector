@@ -1,0 +1,269 @@
+% Hyperparameters and how they were chosen
+%=====================================================================================
+\section{Hyperparameters and how they were chosen}
+\label{sec:hyper}
+%=====================================================================================
+
+Tables~\ref{tab:hyper} and~\ref{tab:hyper2} list the hyperparameters of all members. The learning
+rate, batch size, optimiser, loss and mixup strength were set once; the quantities that \emph{were}
+varied, and the evidence behind each choice, follow.
+
+\begin{table}[t]
+\centering
+\small
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}l cccc@{}}
+\toprule
+ & A. CNN & B. CNN + transformer & C. SincNet & D. SincNet + att. \\
+\midrule
+input & \multicolumn{2}{c}{log-mel $128\times101$} & \multicolumn{2}{c}{waveform, 16\,000 samples} \\
+loss & \multicolumn{4}{c}{BCE with logits, positive class weight $n_0/n_1$} \\
+optimiser & \multicolumn{4}{c}{AdamW, batch size 64} \\
+epochs / SWA epochs & \multicolumn{4}{c}{200 / 161--200} \\
+learning rate & \multicolumn{4}{c}{$10^{-3}$ peak, cosine to $2\cdot10^{-4}$ at epoch 160, then constant} \\
+warmup epochs & 3 & 5 & 3 & 3 \\
+weight decay (AdamW) & $5\cdot10^{-4}$ & $10^{-2}$ & $5\cdot10^{-4}$ & $5\cdot10^{-4}$ \\
+gradient clipping & none & 1.0 & 5.0 & 5.0 \\
+dropout & 0.35 & 0.1 (encoder), 0.3 (head) & 0.35 & 0.35 \\
+mixup & \multicolumn{4}{c}{Beta(0.4, 0.4); power domain for A and B} \\
+training augmentation & \multicolumn{2}{c}{\begin{tabular}{c}tilt/EQ, speed 0.85--1.15,\\ shift $\pm$8 frames, warp 0.9--1.1,\\ 1 freq.\ mask $\le$12 bins, 1 time mask $\le$10 frames\end{tabular}}
+ & \multicolumn{2}{c}{\begin{tabular}{c}tilt/EQ, speed 0.88--1.12,\\ shift $\pm$80 ms,\\ 1 freq.\ mask $\le$9\%, 1 time mask $\le$100 ms\end{tabular}} \\
+TTA views & \multicolumn{2}{c}{\begin{tabular}{c}original, shift $\pm$4 frames,\\ speed 0.95/1.05, warp 0.96/1.04\end{tabular}}
+ & \multicolumn{2}{c}{\begin{tabular}{c}original, shift $\pm$40 ms,\\ speed 0.95/1.05/0.97/1.03\end{tabular}} \\
+test-time BatchNorm & \multicolumn{4}{c}{AdaBN: statistics re-estimated on the 3000 test clips} \\
+\bottomrule
+\end{tabular}}
+\caption{Hyperparameters of members A--D, trained from scratch.}
+\label{tab:hyper}
+\end{table}
+
+\begin{table}[!ht]
+\centering
+\small
+\begin{tabular}{@{}l l l@{}}
+\toprule
+ & fine-tuning of A--D & member F \\
+\midrule
+start & SWA weights of each fold & random \\
+epochs / averaged epochs & 30 / 16--30 & 40 / none \\
+optimiser & AdamW, decay as in Table~\ref{tab:hyper} & AdamW, weight decay 0.1 \\
+learning rate & $2\cdot10^{-4}$, constant & one cycle, peak $10^{-3}$ \\
+domain classifier & 256 units, Adam, $10^{-3}$ & 256 units, AdamW, one cycle \\
+mask batch / domain batch & 64 / 16 labelled + 16 test & 64 / 32 labelled + 32 test \\
+$\lambda_{\max}$ & 0.5 & 0.5 \\
+dropout & as in Table~\ref{tab:hyper} & 0.35 (input), 0.7 (hidden) \\
+mixup & Beta(0.4, 0.4) & Beta(0.4, 0.4), on Fisher vectors \\
+pseudo-label threshold $\tau$ & 0.85, balanced & 0.85, balanced \\
+sound dictionary & --- & 64 Gaussians, 3 random starts \\
+models averaged & 5 folds & 5 folds $\times$ 3 dictionaries \\
+\bottomrule
+\end{tabular}
+\caption{Hyperparameters of the domain-adversarial fine-tuning and of member F.
+$\lambda_{\max} = 0.5$ and $\tau = 0.85$ were set once and not searched, because labelled clips
+cannot show their effect on new speakers. The domain batch of the SincNets is limited by the 4~GB
+of GPU memory.}
+\label{tab:hyper2}
+\end{table}
+
+\subsection{Features, regularisation and training length of the CNN (tries 1--4)}
+Table~\ref{tab:cnn-configs} compares the four CNN configurations trained before mixup and SWA.
+Stronger regularisation (try 3) raised the local score but not the public score (it did raise the
+private one); the redesign of try 4 for new speakers and microphones gave the best test score on both
+parts with the \emph{lowest} local accuracy. The
+best epoch moved later as regularisation increased, a hint that longer training was needed.
+
+\begin{table}[t]
+\centering
+\small
+\setlength{\tabcolsep}{4pt}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}c l c c c l c c c@{}}
+\toprule
+try & features & weight decay & SpecAug & patience & best epoch per fold & local acc. & public & private \\
+\midrule
+1 & 64 mel, FFT 512 & $10^{-4}$ & --- & 10 & median 17 & 0.869$^a$ & \best{0.757} & 0.750 \\
+2 & 64 mel, FFT 512 & $10^{-4}$ & --- & none (300 ep.) & 21 (min.\ val.\ loss) & 0.863$^b$ & 0.730 & 0.736 \\
+3 & 64 mel, FFT 512 & $10^{-3}$ & 2+2 masks & 15 & 36, 38, 49, 42, 59 & 0.882$^b$ & 0.744 & 0.780 \\
+4 & 128 mel, FFT 1024 & $5\cdot10^{-4}$ & 1+1 masks & 15 & 64, 57, 52, 46, 50 & 0.846$^c$ & \best{0.759} & \best{0.781} \\
+\bottomrule
+\end{tabular}}
+\caption{Spectrogram CNN configurations before mixup and SWA. $^a$OOF on \code{train.txt}.
+$^b$\code{validation.txt} (try 2: last epoch; its best epoch reached 0.880, chosen on
+\code{validation.txt} itself). $^c$OOF on all 9000 clips. Local accuracies are not directly
+comparable across rows, because they are measured on different clips.}
+\label{tab:cnn-configs}
+\end{table}
+
+\subsection{Early stopping vs.\ best epoch vs.\ SWA}
+\label{sec:hyper-swa}
+Table~\ref{tab:swa} compares three ways of choosing the final weights: early stopping, the single
+best epoch of the 200 (chosen on the held-out clips themselves, so optimistic), and the SWA average.
+SWA is as accurate as the best epoch without choosing anything on the held-out clips.
+
+\begin{table}[t]
+\centering
+\small
+\begin{tabular}{@{}l cc cc cc@{}}
+\toprule
+ & \multicolumn{2}{c}{earlier try, early stopping} & \multicolumn{2}{c}{best single epoch$^*$} & \multicolumn{2}{c}{SWA (used)} \\
+\cmidrule(lr){2-3}\cmidrule(lr){4-5}\cmidrule(lr){6-7}
+member & acc. & log loss & acc. & log loss & acc. & log loss \\
+\midrule
+A. CNN                & 0.8462 & 0.3522 & 0.8723 & 0.3071 & 0.8630 & 0.3209 \\
+B. CNN + transformer  & 0.8480 & 0.3467 & 0.8793 & 0.2894 & 0.8870 & 0.2820 \\
+C. SincNet            & ---    & ---    & 0.8991 & 0.2518 & 0.9000 & 0.2681 \\
+D. SincNet + attention& ---    & ---    & 0.9066 & 0.2408 & 0.9069 & 0.2573 \\
+\bottomrule
+\end{tabular}
+\caption{Out-of-fold accuracy and log loss on the 9000 labelled clips, with TTA. ``Earlier
+try'' is the same architecture trained without mixup and SWA, with early stopping (try 4
+CNN, try 5 transformer). $^*$Chosen on the held-out clips themselves, so optimistic.}
+\label{tab:swa}
+\end{table}
+
+\subsection{Training length and the start of averaging (tries 7b, 10)}
+Table~\ref{tab:folds} justifies the 200 epochs: the epoch with the lowest validation loss is late in
+almost every fold (after 150 for both SincNets). Only for the CNN is the best epoch clearly better than
+SWA; for the transformer SWA is better on every fold.
+
+\begin{table}[t]
+\centering
+\small
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}l c ccccc@{}}
+\toprule
+member & & fold 1 & fold 2 & fold 3 & fold 4 & fold 5 \\
+\midrule
+\multirow{3}{*}{A. CNN (try 8)} & best epoch & 133 & 162 & 98 & 130 & 142 \\
+ & acc.\ best epoch & 0.872 & 0.872 & 0.873 & 0.873 & 0.872 \\
+ & acc.\ SWA & 0.872 & 0.862 & 0.861 & 0.858 & 0.863 \\
+\midrule
+\multirow{3}{*}{B. CNN + transformer (try 9)} & best epoch & 107 & 81 & 88 & 101 & 112 \\
+ & acc.\ best epoch & 0.876 & 0.877 & 0.867 & 0.886 & 0.890 \\
+ & acc.\ SWA & 0.894 & 0.882 & 0.868 & 0.896 & 0.896 \\
+\midrule
+\multirow{3}{*}{C. SincNet (try 7b)} & best epoch & 199 & 194 & 182 & 199 & 182 \\
+ & acc.\ best epoch & 0.913 & 0.896 & 0.893 & 0.903 & 0.892 \\
+ & acc.\ SWA & 0.912 & 0.897 & 0.891 & 0.907 & 0.894 \\
+\midrule
+\multirow{3}{*}{D. SincNet + attention (try 11)} & best epoch & 193 & 163 & 188 & 194 & 159 \\
+ & acc.\ best epoch & 0.911 & 0.906 & 0.907 & 0.907 & 0.903 \\
+ & acc.\ SWA & 0.914 & 0.902 & 0.901 & 0.912 & 0.907 \\
+\bottomrule
+\end{tabular}
+\caption{Per fold: the epoch with the lowest validation-fold loss among the 200, and the
+held-out accuracy (1800 clips, TTA) of that epoch and of the SWA average.}
+\label{tab:folds}
+\end{table}
+
+Try 10 trained one SincNet on \code{train.txt} for 300 epochs instead of 5 fold models: as good on
+\code{validation.txt} (0.898), but 0.768 on the public test set against 0.814 (private: 0.735 against
+0.815).
+
+\subsection{Weight decay, warmup and gradient clipping}
+Weight decay was varied for the CNN ($10^{-4}$, $10^{-3}$, $5\cdot10^{-4}$;
+Table~\ref{tab:cnn-configs}), and $5\cdot10^{-4}$ was kept afterwards. The transformer's stronger
+decay, warmup and clipping are the usual stabilisers for a transformer trained from scratch.
+
+\subsection{Ensemble weights}
+\label{sec:weights}
+In try 5 the transformer's weight in the two-model average was swept from 0 to 1
+(Figure~\ref{fig:weights}): best and flat between 0.4 and 0.6, so 0.5 was used. Later tries searched
+all weights on a 0.1 grid (Table~\ref{tab:weightgrid}). The grid optimum lowers the OOF log loss only
+slightly and often gives a member weight 0, while on the leaderboard each member added with an equal
+share raised the score; and OOF clips come from known speakers, so fitted weights are tuned to the
+wrong distribution. Equal weights were used.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.75\textwidth]{weight_sweep.pdf}
+\caption{Try 5: OOF accuracy (left) and log loss (right) of $(1-w)\cdot\text{CNN} +
+w\cdot\text{transformer}$ on the 9000 labelled clips. Dotted line: the weight used.}
+\label{fig:weights}
+\end{figure}
+
+\begin{table}[t]
+\centering
+\small
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}l l ccc@{}}
+\toprule
+try & weights & OOF log loss & OOF accuracy & test masked \\
+\midrule
+\multirow{2}{*}{7b: (try 4 CNN, try 5 transf., C)} & equal thirds (used) & 0.2682 & 0.9010 & 63.1\% \\
+ & grid best (0.1, 0.2, 0.7) & 0.2561 & 0.9163 & 60.9\% \\
+\midrule
+\multirow{2}{*}{8: (A, try 5 transf., C)} & equal thirds (used) & 0.2630 & 0.9162 & 62.3\% \\
+ & grid best (0.2, 0.2, 0.6) & 0.2553 & 0.9229 & 61.0\% \\
+\midrule
+\multirow{2}{*}{9: (A, B, C)} & equal thirds (used) & 0.2517 & 0.9202 & 61.6\% \\
+ & grid best (0.0, 0.5, 0.5) & 0.2410 & 0.9243 & 61.1\% \\
+\midrule
+\multirow{4}{*}{11: (A, B, C, D)} & equal quarters (used) & 0.2431 & 0.9314 & 60.6\% \\
+ & both SincNets only (0, 0, 0.5, 0.5) & 0.2536 & 0.9113 & 57.7\% \\
+ & D replaces C (1/3, 1/3, 0, 1/3) & 0.2469 & 0.9197 & 61.4\% \\
+ & grid best (0.0, 0.4, 0.1, 0.5) & 0.2341 & 0.9298 & 60.5\% \\
+\bottomrule
+\end{tabular}}
+\caption{Ensemble weights searched on the OOF predictions (0.1 grid, lowest log loss). The
+``both SincNets only'' row was submitted as submission 15 and scored 0.813 (private 0.822), against
+0.830 (0.828) for equal quarters.}
+\label{tab:weightgrid}
+\end{table}
+
+\subsection{Decision threshold}
+The threshold stays at 0.5, which is close to optimal out of fold (0.9314 against 0.9333 at 0.53;
+Figure~\ref{fig:threshold}). The best OOF threshold, 0.53, was submitted (submission 19) and lowered the
+public score from 0.843 to 0.840 (the private score stayed at 0.836); a threshold matching the labelled class balance (about 0.6) was never
+submitted. AdaBN and DANN reduce the excess of masks without assuming a class balance.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.75\textwidth]{threshold_sweep.pdf}
+\caption{Decision threshold of the four-member ensemble (submissions 14 and 16). Left: OOF accuracy on the 9000 labelled
+clips. Right: share of test clips predicted as masked, without and with AdaBN.}
+\label{fig:threshold}
+\end{figure}
+
+\subsection{Member F: classifier, adaptation and weight}
+\label{sec:fishertuning}
+To judge member F on the test recordings without their labels, the pseudo-labelled clips are split
+into two halves, and each half is predicted by a model trained on the labelled clips and the
+\emph{other} half (``test agreement''); a model trained on a clip would trivially agree with it.
+
+\begin{table}[!ht]
+\centering
+\small
+\begin{tabular}{@{}l ccc@{}}
+\toprule
+version of member F & OOF acc. & ensemble OOF & test agreement \\
+\midrule
+SVM, labelled clips only            & 0.850 & 0.940 & 0.844 \\
+SVM + pseudo-labels (sub.\ 28)       & 0.849 & 0.940 & 0.885 \\
+\midrule
+network, labelled clips only        & \best{0.874} & \best{0.941} & 0.836 \\
+network + DANN                      & 0.864 & 0.940 & 0.852 \\
+network + pseudo-labels             & 0.873 & \best{0.941} & 0.897 \\
+network + pseudo-labels + DANN (sub.\ 29, 30) & 0.870 & 0.940 & \best{0.910} \\
+\bottomrule
+\end{tabular}
+\caption{Member F: classifier and adaptation. ``Ensemble OOF'' is the OOF accuracy of A--D with F at half weight. Without F, the ensemble of A--D (submission 24) has
+an OOF accuracy of 0.934.}
+\label{tab:fisher}
+\end{table}
+
+Every version improves the ensemble on labelled clips by about the same amount
+(Table~\ref{tab:fisher}); they differ on the test recordings, where pseudo-labels and DANN both help
+and add up.
+
+\paragraph{Weight.} F was first given half weight as a precaution. The OOF accuracy rises up to a
+weight of about 1 and then levels off (Figure~\ref{fig:fisherweight}); equal weights (submission 30)
+scored highest, 0.856 against 0.853 (private 0.841 against 0.840).
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.75\textwidth]{fisher_weight.pdf}
+\caption{Weight of member F next to members A--D (weight 1 each): OOF accuracy and number of test
+labels that differ from submission 24. Dotted line: the weight used.}
+\label{fig:fisherweight}
+\end{figure}

@@ -1,0 +1,120 @@
+% The problems
+%=====================================================================================
+\section{The problems this project had to solve}
+\label{sec:problems}
+\label{sec:why}
+%=====================================================================================
+
+Almost every step of the project answers one of six problems. This section shows the evidence for
+each; the sections after it show what was done about it. Table~\ref{tab:problems} is the map.
+
+\paragraph{Problem 1: a network trained from scratch on 9000 one-second clips overfits.} The first
+long-trained CNN reached 100\% training accuracy while its validation loss rose from 0.39 to 1.81
+(Figure~\ref{fig:try2}, Section~\ref{sec:p1}). The network memorises the training clips and becomes
+overconfident.
+
+\paragraph{Problem 2: the test clips come from other speakers and other recordings.} This is the
+main problem of the project. A classifier that tries to tell two sets of clips apart from their
+average spectrum (\emph{adversarial validation}) cannot separate \code{train.txt} from
+\code{validation.txt} (AUC 0.54), but separates the labelled clips from the test clips almost
+perfectly (AUC 0.96; Figure~\ref{fig:ood}b). On a map of the clips, train and validation clips mix,
+while many test clips form regions of their own (Figure~\ref{fig:ood}a). The networks see the same
+difference in their own features (Figure~\ref{fig:ood}c).
+
+\begin{figure}[!ht]
+\centering
+\includegraphics[width=\textwidth]{ood_shift.pdf}
+\caption{The distribution shift between the labelled and the test clips. \textbf{a.} Every clip is
+described by the mean and spread of its 64 mel-band log energies, with its loudness removed; t-SNE
+places similar clips close together. \textbf{b.} Adversarial validation: a gradient-boosting
+classifier learns to tell two sets apart from the same description; histograms of its out-of-fold
+probability that a clip is a test clip. \textbf{c.} The same question asked on each network's
+features (the domain-gap probe of Section~\ref{sec:dann}), before and after the networks were
+adapted to the test audio.}
+\label{fig:ood}
+\end{figure}
+
+\paragraph{Problem 2 has a dangerous side: the test recordings look a little ``masked''.}
+Figure~\ref{fig:maskshift}a compares two differences of the average spectrum: masked minus unmasked
+clips (the effect of a mask), and test minus labelled clips (the effect of the new recordings). Both
+remove energy above about 3.5~kHz, and the two curves correlate at 0.72. A model that has learned
+``less high-frequency energy means mask'' therefore calls too many test clips masked: every member
+calls 57--62\% of them masked, against 51\% in the labelled data (Figure~\ref{fig:maskshift}b).
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.85\textwidth]{mask_vs_shift.pdf}
+\caption{\textbf{a.} Difference of the average log energy per mel band (loudness removed), in dB:
+masked minus unmasked labelled clips (blue), and test minus labelled clips (orange). \textbf{b.}
+Share of the 3000 test clips that members A--D (trained on the labelled clips, before any
+adaptation) call masked.}
+\label{fig:maskshift}
+\end{figure}
+
+\paragraph{Problem 3: local scores do not predict the test score.} Because the labelled clips share
+their speakers, a model is scored locally on voices it already knows. Every validation and
+out-of-fold accuracy is 5--10 points above the public score of the same submission
+(Figure~\ref{fig:localpublic}), and it ranks submissions badly: submission 12 matched the best
+SincNet on validation and lost 4.6 points on the public and 8.0 on the private test set. Decisions therefore needed other
+evidence: the shift itself (Figure~\ref{fig:ood}), and later a test on speakers the models have
+never heard.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.5\textwidth]{local_vs_public.pdf}
+\caption{Local accuracy (on \code{validation.txt}, and out of fold on the 9000 labelled clips)
+against the public test accuracy of the same submission. Every point lies far below the dotted
+line where both would be equal.}
+\label{fig:localpublic}
+\end{figure}
+
+\paragraph{Problem 4: a single model's mistakes are its own.} Any one network, however well trained,
+makes systematic mistakes on the new recordings. Models that look at the clip in different ways
+(spectrogram, waveform, a classical description) make different mistakes, and averaging them
+cancels part of the error (Section~\ref{sec:p3} and Figure~\ref{fig:errcorr}).
+
+\paragraph{Problem 5: a new voice biases all of its clips one way.} The clearest proof needed the
+speakers. Once the labelled clips had been sorted into speakers (Section~\ref{sec:recordings}),
+models of the same kinds were trained without nine of them and tested on those nine
+(Section~\ref{sec:unseen}). The same models are right on 87--93\% of the clips of speakers they know
+but only on 68--75\% of the clips of speakers they never heard (Figure~\ref{fig:unseenspeakers}a).
+Most of the loss comes from a \emph{tilt}: one new speaker had 57\% of their clips truly masked, and
+the models called 22\% of them masked; another 52\% and 30\% (Figure~\ref{fig:unseenspeakers}b).
+For a known speaker the share called masked is close to the truth.
+
+\begin{figure}[!ht]
+\centering
+\includegraphics[width=\textwidth]{unseen_speakers.pdf}
+\caption{\textbf{a.} The same three kinds of model on the same 6785 labelled clips: out of fold,
+where the model has heard other clips of the speaker (blue), and trained without the speaker
+(orange). \textbf{b.} For each of the nine speakers: the share of their clips that is truly masked
+(black), and the share the average of the three models calls masked when it knows the speaker
+(circles) and when it does not (squares); the numbers at the bottom are the accuracy on that
+speaker when the speaker is new.}
+\label{fig:unseenspeakers}
+\end{figure}
+
+\paragraph{Problem 6: every clip is judged alone.} The clips were cut from longer recordings of a
+few speakers, but until submission 30 each one-second clip was judged without the others. Two
+consecutive seconds of a recording cannot differ in mask, and all clips of one speaker share their
+voice and so their tilt (Section~\ref{sec:recordings}).
+
+\begin{table}[!ht]
+\centering
+\small
+\begin{tabularx}{\textwidth}{@{}l X l l@{}}
+\toprule
+problem & what was done & submissions & section \\
+\midrule
+1. overfitting & cross-validation, SpecAugment, weight decay; finally mixup and SWA & 1--3, 8--11 & \ref{sec:p1}, \ref{sec:recipe} \\
+2. new speakers and recordings & per-clip loudness, voice and microphone augmentation, TTA & 4 & \ref{sec:p2} \\
+ & learning from the unlabelled test audio: AdaBN, pseudo-labels, DANN & 16--30 & \ref{sec:p4} \\
+3. local scores mislead & adversarial validation, domain-gap probe, unseen-speaker test & 4, 20--27, 32--34 & \ref{sec:p2}, \ref{sec:dann}, \ref{sec:unseen} \\
+4. one model's mistakes & different architectures and inputs, averaged & 5--15, 28--30 & \ref{sec:p3}, \ref{sec:fisher} \\
+5. a voice tilts its clips & find the speakers, remove each speaker's tilt, votes & 32--34 & \ref{sec:recordings} \\
+6. clips judged alone & links between consecutive clips & 31--34 & \ref{sec:recordings} \\
+\bottomrule
+\end{tabularx}
+\caption{The six problems, what was done about each, and where.}
+\label{tab:problems}
+\end{table}

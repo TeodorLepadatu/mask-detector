@@ -1,0 +1,209 @@
+% Problem 4: models that make different mistakes (submissions 5-15)
+%=====================================================================================
+\section{Models that make different mistakes (submissions 5--15)}
+\label{sec:p3}
+%=====================================================================================
+
+\paragraph{The problem.} By try 4, tuning the CNN had stopped improving the test score: its mistakes
+on the new recordings are systematic, and a better version of the same model repeats them. An average
+only helps when its members make \emph{different} mistakes (Problem 4). So the next tries added models
+that look at the clip in different ways, and then a training recipe that finally ended the
+overfitting of Problem 1.
+
+\subsection{The submissions}
+\begin{itemize}
+  \item \textbf{Submission 5} (try 5, \textbf{0.770}). A CNN + transformer, averaged 50/50 with try 4's
+  CNN: +1.1 points.
+  \item \textbf{Submission 6} (try 6, \textbf{0.800}). A SincNet on the raw waveform, averaged 1/3 each
+  with the two spectrogram models: +3.0 points, the largest gain before the speaker step of submission
+  32.
+  \item \textbf{Submission 7} (try 6, \textbf{0.782}). That SincNet alone: the best single model so far,
+  but weaker than the ensemble, and still overfitting (Figure~\ref{fig:try6}). I have now relalised that a single model is never enough and that ensembles are the only way to get a good result here.
+  \item \textbf{Submissions 8, 9} (try 7b, \textbf{0.803 / 0.814}). The SincNet as 5 fold models with
+  mixup and weight averaging over 200 epochs (member C). Alone (9) it beat the ensemble with the two
+  old spectrogram models (8), so these needed the same recipe.
+  \item \textbf{Submissions 10, 11} (tries 8, 9, \textbf{0.813 / 0.820}). The CNN (member A) and the
+  CNN + transformer (member B) retrained with that recipe; A + B + C reached 0.820.
+  \item \textbf{Submission 12} (try 10, \textbf{0.768}). Is one SincNet on 8000 clips better than five
+  on 7200 each? As good on validation (0.898), but 4.6 points worse on the public and 8.0 on the
+  private test set: five fold models generalise much better to new speakers.
+  \item \textbf{Submissions 13, 14, 15} (try 11, \textbf{0.813 / 0.830 / 0.813}). A SincNet with
+  attention (member D): alone, A + B + C + D, and C + D. Dropping the spectrogram members cost 1.7
+  points.
+\end{itemize}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.85\textwidth]{try6_train_validation.jpg}
+\caption{Try 6, one SincNet trained on \code{train.txt}, validated on \code{validation.txt}. After the
+best validation loss (epoch 45, dotted line) the validation loss creeps up.}
+\label{fig:try6}
+\end{figure}
+
+\begin{table}[t]
+\centering
+\small
+\begin{tabularx}{\textwidth}{@{}l X r r r r r@{}}
+\toprule
+ & & & \multicolumn{2}{c}{OOF, 9000 clips} & test & \\
+\cmidrule(lr){4-5}
+member & input & params & accuracy & log loss & mask \% & time \\
+\midrule
+A. residual CNN (try 8)           & 128-band log-mel spectrogram & 691\,073 & 0.8630 & 0.3209 & 59.9 & 8.7 h \\
+B. CNN + transformer (try 9)      & 128-band log-mel spectrogram & 640\,130 & 0.8870 & 0.2820 & 61.8 & 6.6 h \\
+C. SincNet (try 7b)               & raw waveform                 & 677\,569 & 0.9000 & 0.2681 & 58.0 & 9.2 h \\
+D. SincNet + attention (try 11)   & raw waveform                 & 835\,273 & 0.9069 & 0.2573 & 57.0 & 10.1 h \\
+\midrule
+ensemble, $\tfrac14$ each & & 2\,844\,045 & \best{0.9314} & \best{0.2431} & 60.6 & \\
+\bottomrule
+\end{tabularx}
+\caption{Members A--D as trained on the labelled clips (submission 14). Accuracy and log loss are
+out-of-fold, with TTA. ``test mask \%'' is the share of test clips called masked, before any
+adaptation (labelled data: 51.2\%). ``time'' is the 5-fold training time on a GTX~1650 laptop GPU.}
+\label{tab:members}
+\end{table}
+
+\subsection{The tricks: new models}
+
+\paragraph{Averaging different models (the ensemble).} If two models make independent mistakes,
+their average is wrong less often than either: a clip is lost only when both lean the wrong way.
+Models that read the clip differently (spectrogram, waveform) make more independent mistakes than two
+versions of one model (Section~\ref{sec:ensemble}). All members get equal weights.
+
+\paragraph{CNN + transformer with attention pooling (member B).}
+\label{sec:transformer}
+Three residual blocks turn the spectrogram into 25 steps of 40~ms. Two transformer layers then let
+every step compare itself with every other step: the same voice produces every sound in the clip, so
+comparing, say, a fricative with a vowel helps separate the effect of the mask from that of the voice.
+Attention pooling gives each step a learned weight, so voiced steps, where the muffling is audible,
+count more than silence (Figure~\ref{fig:tfattention}). A transformer trained from scratch overfits
+quickly, so it gets a learning-rate warmup, stronger weight decay and gradient clipping.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.85\textwidth]{transformer_swa_attention.jpg}
+\caption{Member B on four held-out clips: spectrogram (top) and the attention-pooling weight of each of
+the 25 time steps (bottom; dotted line: equal weights). Unlike the CNN, the model does not average the
+clip evenly.}
+\label{fig:tfattention}
+\end{figure}
+
+\paragraph{SincNet, a learned filterbank on the raw waveform (member C).}
+\label{sec:sincnet}
+A spectrogram is a fixed, hand-designed analysis: the mel bands, the frame length and the discarded
+phase are all chosen in advance. SincNet instead reads the 16\,000 samples directly and learns its own
+frequency analysis. Its first layer is 80 band-pass filters (Section~\ref{sec:audio}) slid along the
+waveform, each 251 samples (16~ms) long. An ordinary convolution would have to learn all 251 weights of
+every filter from only 9000 clips, and usually ends up with noisy filters. In SincNet every filter is
+an ideal band-pass shape (a sinc function, smoothed by a window), and only its two edges, the lower and
+the upper cutoff frequency, are learned: 160 numbers for the whole layer. The filters start spread like
+the mel scale and move during training to where the useful information is (Figure~\ref{fig:filters}).
+The 80 filtered signals then go through a 1-D CNN over time: residual blocks with 64 to 256 channels
+that shrink the 16\,000 time steps to 62, followed by the mean and spread of every channel over time
+(512 numbers) and a small classifier. Each clip is first scaled to unit loudness (RMS). \emph{Why:} the
+network can choose a finer frequency resolution exactly where the mask acts, keeps information the
+spectrogram throws away, and, because it sees the clip so differently, makes different mistakes from
+the spectrogram models.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.85\textwidth]{sincnet_long_learned_filters.png}
+\caption{Member C, the sinc filterbank. Left: pass band of every filter before (grey, mel spacing) and
+after training (blue). Right: number of filter centres per 500~Hz band.}
+\label{fig:filters}
+\end{figure}
+
+\paragraph{Waveform augmentation.} The SincNets get the same kinds of augmentation as the spectrogram
+models, done on the audio: a random microphone colouring, a silenced band, a speed change (tempo and
+pitch together, like a different speaker), a shift and a silenced moment
+(Figure~\ref{fig:waveaug}). Speed changes are done at 4 times the sample rate, so the high
+frequencies, where the mask cue is, are not blurred.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.85\textwidth]{sincnet_long_augmentation_examples.jpg}
+\caption{Waveform augmentation used by the SincNets (C, D), shown as spectrograms of the augmented
+audio.}
+\label{fig:waveaug}
+\end{figure}
+
+\paragraph{Squeeze-and-excitation and attentive statistics pooling (member D).}
+\label{sec:attention}
+Member D is the SincNet with two kinds of attention taken from speaker-recognition networks
+and written from scratch.
+
+\emph{Squeeze-and-excitation (SE)} sits inside every residual block. ``Squeeze'': each channel is
+averaged over the whole clip, giving one number per channel that summarises the clip. ``Excitation'': a
+tiny two-layer network looks at all these numbers together and outputs one weight between 0 and 1 per
+channel. Every channel is then multiplied by its weight before the block's output. In the early blocks
+channels behave roughly like frequency bands, so the network can, for each clip, turn up the bands
+where a mask removes energy and turn down those that only describe the voice. It is attention over
+channels, decided once per clip.
+
+\emph{Attentive statistics pooling (ASP)} replaces the last step that turns the sequence of 62 time
+steps into one vector. Plain statistics pooling takes the mean and spread of every channel over time,
+so a silent moment counts as much as a vowel. ASP first lets a small network score every time step,
+for every channel, using the step's features together with the clip's overall mean and spread; the
+scores are turned into weights that sum to 1 over time, and the mean and spread are computed with
+these weights. Voiced frames, where the muffling is audible, then count more than pauses and noise
+(Figure~\ref{fig:pooling}). It is attention over time.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.85\textwidth]{sincnet_attention_pooling.jpg}
+\caption{Member D, attentive statistics pooling on four held-out clips: waveform (top) and pooling
+weight of each time step (bottom; dotted line: equal weights).}
+\label{fig:pooling}
+\end{figure}
+
+\subsection{The tricks: a training recipe that ends the overfitting}
+\label{sec:recipe}
+The recipe was developed for the SincNet (try 7b), then applied unchanged to members A, B and D.
+Figures~\ref{fig:overfit} and~\ref{fig:sinccurves} show its effect: the validation loss no longer
+rises over 200 epochs.
+
+\paragraph{Mixup.} Every training clip is blended with a random partner from the batch, and so is its
+label: 70\% of a masked clip plus 30\% of an unmasked one has the target 0.7. \emph{Why:} the network
+never sees the same example twice, and it learns to answer moderately between examples instead of
+being certain everywhere, which is exactly the overconfidence of Figure~\ref{fig:try2}. Spectrograms
+are mixed as sounds played together (in power, not in log units). This was the only way in which I have managed to stop the quick overfitting of the transformer model (member B), which is otherwise very powerful and overfits quickly.
+
+\paragraph{A long learning-rate schedule.} A short warmup protects the random initial weights from
+large, unreliable steps; a cosine decay over 160 epochs explores and then settles; a small constant
+rate in the last 40 epochs prepares the weight averaging. Weight decay is not applied to biases,
+normalisation parameters or the sinc cutoffs (it would pull every cutoff towards 0~Hz).
+
+\paragraph{Stochastic weight averaging (SWA).} Normally the weights of one epoch are kept, usually the
+epoch with the lowest validation loss (early stopping). SWA keeps an \emph{average} instead. During
+the last 40 of the 200 epochs the learning rate is held at a small constant value, so the weights keep
+moving around a good region of the loss surface rather than settling into one point; after each of
+these epochs the current weights are added to a running average, and the final model uses the
+averaged weights. Averaging weights only works because the epochs are close to each other; the result
+lies near the middle of the good region, where small changes of the data change the loss little, and
+such ``flat'' solutions generalise better. Because the averaged weights match no single epoch, the
+BatchNorm statistics (see AdaBN) are recomputed with one pass over the training clips. \emph{Why:} it
+gives better and less overconfident predictions than any single epoch, and it removes early stopping,
+so no epoch has to be chosen on held-out clips. Its cost is almost nothing: an average of weights.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.85\textwidth]{cv_train_validation.jpg}\\[4pt]
+\includegraphics[width=0.85\textwidth]{cnn_swa_cv_train_validation.jpg}
+\caption{The same residual CNN, 5 folds. \textbf{Top:} try 4, without mixup and SWA: the validation
+loss stops improving after about 30 epochs while training accuracy pulls away (overfitting).
+\textbf{Bottom:} try 8, with mixup and SWA (member A): no overfitting over 200 epochs.}
+\label{fig:overfit}
+\end{figure}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.85\textwidth]{sincnet_long_cv_train_validation.jpg}
+\caption{Member C (try 7b), training curves of the 5 folds. Training accuracy (augmented, mixed clips)
+stays below validation accuracy; validation loss is still slowly falling when averaging starts.}
+\label{fig:sinccurves}
+\end{figure}
+
+\paragraph{What these submissions taught.} Different architectures raised the test score from 0.759
+to 0.830, and mixup + SWA ended the overfitting. But every member still called about 60\% of the test
+clips masked (Table~\ref{tab:members}), against 51\% in the labelled data: the shift of
+Figure~\ref{fig:maskshift} was untouched. I have tried adding some weights to the classes, but this did not significantly improve the results. The models had to learn from the test audio itself.
