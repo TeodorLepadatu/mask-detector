@@ -1,6 +1,3 @@
-# try 16 (not submitted): Tent, test-time entropy minimization of the BatchNorm scale and shift
-# run: python scripts/try16_mask_detection_tent.py
-
 import matplotlib
 
 matplotlib.use("Agg")     # figures are saved to files, never shown in a window
@@ -17,9 +14,7 @@ from torch.nn import functional as F
 
 
 
-# ------------------------------------------------------------
-# paths and settings
-# ------------------------------------------------------------
+#### paths and settings ####
 # the repository root is the first folder (here or above) that holds train.txt
 ROOT_DIR = Path.cwd().resolve()
 if not (ROOT_DIR / "train.txt").exists():
@@ -54,7 +49,7 @@ MEMBERS = {
 }
 FOLDS = 5
 
-TENT_LR = 1e-3          # Adam, BatchNorm scale and shift only (as in the Tent paper)
+TENT_LR = 1e-3          # Adam, BatchNorm scale and shift only
 TENT_EPOCHS = 1         # passes over the clips being adapted to
 TENT_BATCH = 32         # small: the backward pass needs memory, and the GPU is shared
 
@@ -65,11 +60,11 @@ print(DEVICE)
 
 
 
-# ------------------------------------------------------------
-# load the definitions of tries 9, 7b and 11
-# ------------------------------------------------------------
+#### load the definitions of tries 9, 7b and 11 ####
 # to use exactly the same models, features and test-time augmentation as when a member was trained,
 # the definitions of its training script
+# runs the top part of another try's script so I get exactly the same model classes, augmentation and
+# TTA. a bit hacky, but copying all that code again would be worse
 def load_definitions(script_name):
     # run a training script's definition parts (everything above its end-of-definitions marker) in a
     # namespace
@@ -92,9 +87,7 @@ for script, namespace in definitions.items():
 # and D get loudness-normalized waveforms
 
 
-# ------------------------------------------------------------
-# spectrograms for A and B, waveforms for C and D
-# ------------------------------------------------------------
+#### spectrograms for A and B, waveforms for C and D ####
 spectrogram_code = definitions["try09_mask_detection_transformer_swa.py"]
 waveform_code = definitions["try11_mask_detection_sincnet_attention.py"]
 read_manifest = spectrogram_code["read_manifest"]
@@ -138,9 +131,7 @@ print(f"loaded in {time.time() - start:.0f} s: spectrograms {tuple(inputs['spect
 # serves spectrogram and waveform models
 
 
-# ------------------------------------------------------------
-# Tent: AdaBN, then entropy minimisation of the BatchNorm scale and shift
-# ------------------------------------------------------------
+#### Tent: AdaBN, then entropy minimisation of the BatchNorm scale and shift ####
 class MemberModel:
     # one fold model of one member, with its input-specific forward / AdaBN / TTA
 
@@ -172,45 +163,62 @@ class MemberModel:
         return self.code["predict_tta"](model, values)
 
 
+# entropy of a yes/no prediction: 0 when the model is sure, log(2) when it's 50/50
 def binary_entropy(logits):
     # -p log p - (1-p) log(1-p) for p = sigmoid(logits), per clip
-    probability = torch.sigmoid(logits)
+    # vars:
+    #   p = sigmoid of the logit = P(mask)
+    p = torch.sigmoid(logits)
     # -log p = softplus(-z), -log(1 - p) = softplus(z): stable for large |z|
-    return probability * F.softplus(-logits) + (1 - probability) * F.softplus(logits)
+    return p * F.softplus(-logits) + (1 - p) * F.softplus(logits)
 
 
+# Tent: after AdaBN, train ONLY the batchnorm scale/shift so the test predictions get more confident
+# (lower entropy). no labels at all. (spoiler: everything drifted towards 'mask', didn't submit it)
 def tent(member_model, values):
     # AdaBN, then TENT_EPOCHS passes of entropy minimisation on BatchNorm scale/shift
     # 1. AdaBN: BatchNorm statistics from the clips being adapted to
-    adapted = member_model.adabn(member_model.model, values)
-    adapted.eval()                                   # dropout off; BatchNorm uses the AdaBN statistics
-    for parameter in adapted.parameters():
-        parameter.requires_grad_(False)
-    trainable = []
-    for module in adapted.modules():
-        if isinstance(module, nn.modules.batchnorm._BatchNorm) and module.affine:
-            module.weight.requires_grad_(True)
-            module.bias.requires_grad_(True)
-            trainable += [module.weight, module.bias]
+    # vars:
+    #   m_ad = copy of the model after AdaBN, this is the one that gets adapted
+    #   prm = one parameter tensor
+    #   bn_params = batchnorm scale and shift, the only things Tent trains
+    #   lyr = one layer of the network
+    #   opt = adam on bn_params
+    #   gen = for the shuffles
+    #   ent_log = loss after every step, for the plot
+    #   perm = shuffled clip order
+    #   i = first clip of the batch
+    #   xb = one batch of test clips
+    #   ent = mean entropy of the predictions = how unsure the model is
+    m_ad = member_model.adabn(member_model.model, values)
+    m_ad.eval()                                   # dropout off; BatchNorm uses the AdaBN statistics
+    for prm in m_ad.parameters():
+        prm.requires_grad_(False)
+    bn_params = []
+    for lyr in m_ad.modules():
+        if isinstance(lyr, nn.modules.batchnorm._BatchNorm) and lyr.affine:
+            lyr.weight.requires_grad_(True)
+            lyr.bias.requires_grad_(True)
+            bn_params += [lyr.weight, lyr.bias]
     # 2. only the BatchNorm scale and shift are trained (about 0.1% of the parameters)
-    optimizer = torch.optim.Adam(trainable, lr=TENT_LR)
-    generator = torch.Generator()
-    entropies = []
+    opt = torch.optim.Adam(bn_params, lr=TENT_LR)
+    # print(sum(p.numel() for p in bn_params), 'bn params trained')
+    gen = torch.Generator()
+    ent_log = []
     for _ in range(TENT_EPOCHS):
-        order = torch.randperm(len(values), generator=generator)
-        for first in range(0, len(values), TENT_BATCH):
-            batch = values[order[first:first + TENT_BATCH]].to(DEVICE)
+        perm = torch.randperm(len(values), generator=gen)
+        for i in range(0, len(values), TENT_BATCH):
+            xb = values[perm[i:i + TENT_BATCH]].to(DEVICE)
             # 3. minimize the mean entropy of the predictions: no labels are used
-            loss = binary_entropy(member_model.forward(adapted, batch)).mean()
-            optimizer.zero_grad(set_to_none=True)
-            loss.backward()
-            optimizer.step()
-            entropies.append(loss.item())
-    for parameter in adapted.parameters():
-        parameter.requires_grad_(False)
-    # the new scale/shift change the inputs of later layers: measure their statistics again
-    # 4. the new scale and shift change later layers' inputs: recompute the statistics once more
-    return member_model.adabn(adapted, values), entropies
+            ent = binary_entropy(member_model.forward(m_ad, xb)).mean()
+            opt.zero_grad(set_to_none=True)
+            ent.backward()
+            opt.step()
+            ent_log.append(ent.item())
+    for prm in m_ad.parameters():
+        prm.requires_grad_(False)
+    # 4. the new scale/shift change the inputs of later layers -> recompute their statistics once more
+    return member_model.adabn(m_ad, values), ent_log
 
 
 def accuracy(probability, truth):
@@ -231,9 +239,7 @@ def mean_entropy(probability):
 # without speaker shift), and on the 3000 test clips.
 
 
-# ------------------------------------------------------------
-# held-out and test predictions with AdaBN and with Tent
-# ------------------------------------------------------------
+#### held-out and test predictions with AdaBN and with Tent ####
 results = {member: {key: (np.zeros(len(labels)) if key.startswith("oof") else [])
                     for key in ("oof_adabn", "oof_tent", "test_adabn", "test_tent")}
            for member in MEMBERS}
@@ -265,9 +271,7 @@ for member in MEMBERS:
 # The recomputed AdaBN predictions must match the saved ones (that is, submission 16)
 
 
-# ------------------------------------------------------------
-# saved vs recomputed AdaBN predictions; saved out-of-fold predictions
-# ------------------------------------------------------------
+#### saved vs recomputed AdaBN predictions; saved out-of-fold predictions ####
 saved_oof = {}
 for member, (_, _, _, _, saved_file, test_key, oof_key) in MEMBERS.items():
     saved = np.load(OUTPUT_DIR / saved_file)
@@ -288,9 +292,7 @@ print(f"recomputed AdaBN ensemble vs submission 16: {np.sum((ensemble_adabn >= 0
 # Out-of-fold accuracy and log loss: no adaptation, AdaBN, and Tent on the held-out fold
 
 
-# ------------------------------------------------------------
-# out-of-fold scores: none / AdaBN / Tent
-# ------------------------------------------------------------
+#### out-of-fold scores: none / AdaBN / Tent ####
 variants = {"no adaptation": saved_oof,
             "AdaBN on held-out fold": {m: results[m]["oof_adabn"] for m in MEMBERS},
             "Tent on held-out fold": {m: results[m]["oof_tent"] for m in MEMBERS}}
@@ -308,9 +310,7 @@ print("(accuracy / log loss)")
 # On the test set: share predicted masked, mean entropy, and labels changed from AdaBN to Tent
 
 
-# ------------------------------------------------------------
-# test: AdaBN (submission 16) vs Tent
-# ------------------------------------------------------------
+#### test: AdaBN (submission 16) vs Tent ####
 print(f"{'':<32}{'masked AdaBN':>14}{'masked Tent':>13}{'entropy AdaBN':>15}{'entropy Tent':>14}"
       f"{'labels changed':>16}")
 for member in list(MEMBERS) + ["ensemble A + B + C + D"]:
@@ -328,9 +328,7 @@ print(f"\nensemble labels changed: {flipped.sum()} ({np.sum(flipped & (ensemble_
 
 
 
-# ------------------------------------------------------------
-# probability histograms and submission18.csv
-# ------------------------------------------------------------
+#### probability histograms and submission18.csv ####
 figure, axes = plt.subplots(1, 2, figsize=(12, 4.2), constrained_layout=True)
 bins = np.linspace(0, 1, 41)
 axes[0].hist(ensemble_adabn, bins=bins, color=BLUE, alpha=0.6, label="AdaBN (submission 16)")

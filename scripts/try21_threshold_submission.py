@@ -1,8 +1,3 @@
-# try 21: the ensemble of submission 17 (A + B + C + pseudo-labelled D, equal weights, TTA + AdaBN)
-# with a higher decision threshold
-# run: python scripts/try21_threshold_submission.py               -> submission19.csv (0.53)
-# run: python scripts/try21_threshold_submission.py --threshold 0.55 --output other.csv
-
 import argparse
 import csv
 from pathlib import Path
@@ -36,7 +31,7 @@ parser.add_argument("--output", default="submission19.csv", help="file name in s
 arguments = parser.parse_args()
 
 # ---- load the members and average them -------------------------------------------------
-out_of_folds, tests = [], []
+oof_list, test_list = [], []
 labels = names = None
 for name, (file, oof_key, test_key) in MEMBERS.items():
     saved = np.load(OUTPUT_DIR / file)
@@ -45,37 +40,40 @@ for name, (file, oof_key, test_key) in MEMBERS.items():
     assert np.array_equal(saved["labels"], labels), f"{name}: label order differs"
     assert list(saved["names"]) == names, f"{name}: test order differs"
     # try 7b saved its out-of-fold predictions as a (3 members, clips) array; SincNet is row 2
-    out_of_folds.append(saved[oof_key] if oof_key else saved["out_of_fold"][2])
-    tests.append(saved[test_key])
-out_of_fold = np.mean(out_of_folds, axis=0)
-test = np.mean(tests, axis=0)
+    oof_list.append(saved[oof_key] if oof_key else saved["out_of_fold"][2])
+    test_list.append(saved[test_key])
+oof_avg = np.mean(oof_list, axis=0)
+test_avg = np.mean(test_list, axis=0)
+# print(oof_avg.shape, test_avg.shape)
 
+# the sweep only uses labelled clips (out of fold), the test set has no labels.
+# oof_avg / test_avg = ensemble average, pred_05 = labels at 0.5, pred = at the new threshold
 # ---- threshold sweep on the out-of-fold predictions (labelled data only) ----------------
 print("threshold  out-of-fold acc  test masked  labels changed vs 0.5")
 for threshold in sorted({0.45, 0.48, 0.5, 0.52, 0.53, 0.55, 0.58, 0.6, arguments.threshold}):
-    oof_accuracy = ((out_of_fold >= threshold) == labels).mean()
-    changed = ((test >= threshold) != (test >= 0.5)).sum()
-    marker = "  <- used" if threshold == arguments.threshold else ""
-    print(f"  {threshold:.2f}       {oof_accuracy:.4f}          {(test >= threshold).mean():.3f}"
-          f"        {changed:4d}{marker}")
+    acc = ((oof_avg >= threshold) == labels).mean()
+    n_changed = ((test_avg >= threshold) != (test_avg >= 0.5)).sum()
+    tag = "  <- used" if threshold == arguments.threshold else ""
+    print(f"  {threshold:.2f}       {acc:.4f}          {(test_avg >= threshold).mean():.3f}"
+          f"        {n_changed:4d}{tag}")
 
 # ---- sanity check: at 0.5 this must be submission 17 ------------------------------------
-predictions_at_half = (test >= 0.5).astype(int)
+pred_05 = (test_avg >= 0.5).astype(int)
 if REFERENCE.exists():
     with REFERENCE.open(encoding="utf-8") as file:
-        reference = {row["name"]: int(row["label"]) for row in csv.DictReader(file)}
-    mismatches = sum(reference[n] != p for n, p in zip(names, predictions_at_half))
-    assert mismatches == 0, f"threshold 0.5 differs from submission17.csv on {mismatches} clips"
+        ref_labels = {row["name"]: int(row["label"]) for row in csv.DictReader(file)}
+    n_diff = sum(ref_labels[n] != p for n, p in zip(names, pred_05))
+    assert n_diff == 0, f"threshold 0.5 differs from submission17.csv on {n_diff} clips"
     print("check: at threshold 0.5 this reproduces submission17.csv exactly")
 
 # ---- write the submission ---------------------------------------------------------------
-predictions = (test >= arguments.threshold).astype(int)
-to_no_mask = int(((predictions == 0) & (predictions_at_half == 1)).sum())
-to_mask = int(((predictions == 1) & (predictions_at_half == 0)).sum())
+pred = (test_avg >= arguments.threshold).astype(int)
+n_to_nomask = int(((pred == 0) & (pred_05 == 1)).sum())
+n_to_mask = int(((pred == 1) & (pred_05 == 0)).sum())
 path = ROOT_DIR / "submissions" / arguments.output
 with path.open("w", newline="", encoding="utf-8") as file:
     writer = csv.writer(file)
     writer.writerow(["name", "label"])
-    writer.writerows(zip(names, predictions))
-print(f"wrote {path.name}: threshold {arguments.threshold}, {predictions.mean():.3f} masked, "
-      f"{to_no_mask} labels mask -> no mask, {to_mask} no mask -> mask vs submission 17")
+    writer.writerows(zip(names, pred))
+print(f"wrote {path.name}: threshold {arguments.threshold}, {pred.mean():.3f} masked, "
+      f"{n_to_nomask} labels mask -> no mask, {n_to_mask} no mask -> mask vs submission 17")

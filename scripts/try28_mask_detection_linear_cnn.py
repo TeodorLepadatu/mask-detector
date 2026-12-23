@@ -1,7 +1,3 @@
-# try 28 (not submitted): a fifth member E, member A's residual CNN on linear-frequency, 3-channel
-# spectrograms (windows of 8, 32 and 64 ms) instead of one mel spectrogram
-# run: python scripts/try28_mask_detection_linear_cnn.py
-
 import matplotlib
 
 matplotlib.use("Agg")     # figures are saved to files, never shown in a window
@@ -98,6 +94,8 @@ BLUE, ORANGE, GRAY, GREEN = "#257de0", "#f47230", "#9a9a9a", "#2a9d5c"
 # ------------------------------------------------------------
 # to use exactly the same models, features and test-time augmentation as when a member was trained,
 # the definitions of its training script
+# runs the top part of another try's script so I get exactly the same model classes, augmentation and
+# TTA. a bit hacky, but copying all that code again would be worse
 def load_definitions(script_name):
     # run a training script's definition parts (everything above its end-of-definitions marker) in a
     # namespace
@@ -180,6 +178,7 @@ class LinearCNN(nn.Module):
         return classify(self, embed(self, inputs))
 
 
+# same as the model's forward pass but it stops before the head; the domain head needs this vector
 def embed(model, inputs):
     # forward pass up to the embedding: (batch, 128)
     return model.classifier[:3](model.features(inputs))            # flatten, linear, activation
@@ -434,6 +433,8 @@ else:
 # ------------------------------------------------------------
 # stage 1, folds 2-5
 # ------------------------------------------------------------
+# belief propagation along chains of linked clips. with a sure link the two log-odds just add up, so
+# the surer clip wins. didn't trust this at first, that's why it's checked on the labelled clips below
 def combine(results):
     # out-of-fold array and fold-averaged test predictions of a list of 5 fold results
     oof = np.zeros(LABELLED, dtype=np.float32)
@@ -481,7 +482,10 @@ print(f"pseudo-labelled clips: {count} mask + {count} no mask = {len(pseudo_indi
 # ------------------------------------------------------------
 # stage 2: DANN building blocks, one fold
 # ------------------------------------------------------------
-# domain-adversarial training (DANN, Ganin & Lempitsky 2015)
+# domain-adversarial training (DANN)
+# the whole DANN trick: forward = identity, backward = gradient * -lambda.
+# so the feature extractor gets pushed to make the domain head WRONG. took me a while before
+# this made sense
 class GradientReversal(torch.autograd.Function):
     @staticmethod
     def forward(context, inputs, strength):
@@ -495,6 +499,7 @@ class GradientReversal(torch.autograd.Function):
 
 
 # a small network from the embedding to one logit: P(test clip)
+# small classifier: is this a labelled clip or a test clip? only used while training
 class DomainHead(nn.Module):
     def __init__(self, inputs=128, hidden=256):
         super().__init__()
@@ -505,19 +510,25 @@ class DomainHead(nn.Module):
         return self.layers(embedding).squeeze(1)
 
 
-# lambda(p) = LAMBDA_MAX (2 / (1 + exp(-10 p)) - 1), p = training progress in [0, 1]: it starts
-# at 0 so the new domain head first learns to separate the sets, then rises
+# lambda(p) = LAMBDA_MAX (2 / (1 + exp(-10 p)) - 1), p = training progress 0..1.
+# starts at 0 because the domain head is random at first (gradient = noise)
 def lambda_at(progress):
     # DANN schedule: 0 at the start, LAMBDA_MAX at the end, steepest early
     return LAMBDA_MAX * (2.0 / (1.0 + np.exp(-LAMBDA_GAMMA * progress)) - 1.0)
 
 
+# AUC = chance that a random positive gets a higher score than a random negative.
+# computed from ranks (mann-whitney), so no sklearn needed here
 def auc(scores, positive):
     # area under the ROC curve (Mann-Whitney), positive = boolean array
-    ranks = np.argsort(np.argsort(scores)) + 1
-    n_positive, n_negative = positive.sum(), (~positive).sum()
+    # vars:
+    #   rk = rank of every score, 1 = lowest
+    #   n_pos = number of positives
+    #   n_neg = number of negatives
+    rk = np.argsort(np.argsort(scores)) + 1
+    n_pos, n_neg = positive.sum(), (~positive).sum()
     # Mann-Whitney U / (n+ n-)
-    return float((ranks[positive].sum() - n_positive * (n_positive + 1) / 2) / (n_positive * n_negative))
+    return float((rk[positive].sum() - n_pos * (n_pos + 1) / 2) / (n_pos * n_neg))
 
 
 def embeddings(model, indices, mean, std):
@@ -527,32 +538,46 @@ def embeddings(model, indices, mean, std):
                           for batch in index_batches(indices, shuffle=False)])
 
 
-# the domain gap: a fresh logistic regression on the frozen embeddings, fitted on half of the
-# held-out training clips and half of the test clips, scored (AUC) on the other halves
+# did DANN work? train a fresh logistic regression to tell labelled from test clips on the embeddings.
+# 0.5 = can't tell them apart (good), 1.0 = totally different. the domain head itself is a bad judge,
+# it's trained against the network
 def domain_gap(model, fold_indices, mean, std):
     # AUC of a fresh logistic regression telling held-out labelled from test embeddings
-    source = embeddings(model, fold_indices, mean, std)
-    target = embeddings(model, np.arange(LABELLED, len(features)), mean, std)
-    generator = torch.Generator()
-    source = source[torch.randperm(len(source), generator=generator)]
-    target = target[torch.randperm(len(target), generator=generator)]
-    half_s, half_t = len(source) // 2, len(target) // 2
-    fit_x = torch.cat((source[:half_s], target[:half_t]))
-    fit_y = torch.cat((torch.zeros(half_s), torch.ones(half_t)))
-    score_x = torch.cat((source[half_s:], target[half_t:]))
-    score_y = np.concatenate((np.zeros(len(source) - half_s), np.ones(len(target) - half_t))).astype(bool)
-    center, scale = fit_x.mean(0), fit_x.std(0).clamp_min(1e-5)
-    fit_x, score_x = (fit_x - center) / scale, (score_x - center) / scale
-    probe = nn.Linear(fit_x.shape[1], 1)
-    optimizer = torch.optim.Adam(probe.parameters(), lr=1e-2, weight_decay=1e-3)
+    # vars:
+    #   src_emb = embeddings of held-out labelled clips
+    #   tgt_emb = embeddings of test clips
+    #   gen = random generator for the shuffles
+    #   hs = half of the labelled ones
+    #   ht = half of the test ones
+    #   x_fit = embeddings the probe is trained on
+    #   y_fit = target: 0 for a labelled clip, 1 for a test clip
+    #   x_eval = the other halves, only used to score the probe
+    #   y_eval = true set of each x_eval row
+    #   opt = adam for the probe
+    #   loss_fn = weighted BCE so both sets count the same
+    src_emb = embeddings(model, fold_indices, mean, std)
+    tgt_emb = embeddings(model, np.arange(LABELLED, len(features)), mean, std)
+    gen = torch.Generator()
+    src_emb = src_emb[torch.randperm(len(src_emb), generator=gen)]
+    tgt_emb = tgt_emb[torch.randperm(len(tgt_emb), generator=gen)]
+    hs, ht = len(src_emb) // 2, len(tgt_emb) // 2
+    x_fit = torch.cat((src_emb[:hs], tgt_emb[:ht]))
+    # print(x_fit.shape)
+    y_fit = torch.cat((torch.zeros(hs), torch.ones(ht)))
+    x_eval = torch.cat((src_emb[hs:], tgt_emb[ht:]))
+    y_eval = np.concatenate((np.zeros(len(src_emb) - hs), np.ones(len(tgt_emb) - ht))).astype(bool)
+    center, scale = x_fit.mean(0), x_fit.std(0).clamp_min(1e-5)
+    x_fit, x_eval = (x_fit - center) / scale, (x_eval - center) / scale
+    probe = nn.Linear(x_fit.shape[1], 1)
+    opt = torch.optim.Adam(probe.parameters(), lr=1e-2, weight_decay=1e-3)
     # both sets count equally
-    loss_function = nn.BCEWithLogitsLoss(pos_weight=torch.tensor(half_s / half_t))
+    loss_fn = nn.BCEWithLogitsLoss(pos_weight=torch.tensor(hs / ht))
     for _ in range(PROBE_STEPS):
-        optimizer.zero_grad()
-        loss_function(probe(fit_x).squeeze(1), fit_y).backward()
-        optimizer.step()
+        opt.zero_grad()
+        loss_fn(probe(x_fit).squeeze(1), y_fit).backward()
+        opt.step()
     with torch.no_grad():
-        return auc(probe(score_x).squeeze(1).numpy(), score_y)
+        return auc(probe(x_eval).squeeze(1).numpy(), y_eval)
 
 
 STAGE2_SETTINGS = {**STAGE1_SETTINGS, "finetune_epochs": FINETUNE_EPOCHS,

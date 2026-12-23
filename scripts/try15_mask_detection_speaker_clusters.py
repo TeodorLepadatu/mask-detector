@@ -1,6 +1,3 @@
-# try 15 (not submitted): shift each speaker cluster's predictions towards a 51% mask fraction
-# run: python scripts/try15_mask_detection_speaker_clusters.py
-
 import matplotlib
 
 matplotlib.use("Agg")     # figures are saved to files, never shown in a window
@@ -15,9 +12,7 @@ import numpy as np
 
 
 
-# ------------------------------------------------------------
-# paths and settings
-# ------------------------------------------------------------
+#### paths and settings ####
 # the repository root is the first folder (here or above) that holds train.txt
 ROOT_DIR = Path.cwd().resolve()
 if not (ROOT_DIR / "train.txt").exists():
@@ -60,9 +55,7 @@ BLUE, ORANGE, GRAY, TEXT = "#257de0", "#f47230", "#9a9a9a", "#191919"
 # removes energy above 4 kHz
 
 
-# ------------------------------------------------------------
-# read audio, compute pitch and low-band features
-# ------------------------------------------------------------
+#### read audio, compute pitch and low-band features ####
 def read_manifest(path, has_labels):
     # file names (and 0/1 labels) from a manifest such as train.txt
     names, labels = [], []
@@ -78,9 +71,11 @@ def read_manifest(path, has_labels):
 
 def load_audio(path):
     # one clip as float32 in [-1, 1), cut or zero-padded to exactly 1 s
-    with wave.open(str(path), "rb") as wav_file:
+    # vars:
+    #   wf = the opened wav file
+    with wave.open(str(path), "rb") as wf:
         # 16-bit PCM samples, scaled to [-1, 1)
-        audio = np.frombuffer(wav_file.readframes(wav_file.getnframes()), dtype="<i2")
+        audio = np.frombuffer(wf.readframes(wf.getnframes()), dtype="<i2")
     audio = audio.astype(np.float32) / 32768.0
     return np.pad(audio[:SAMPLE_RATE], (0, max(0, SAMPLE_RATE - audio.size)))
 
@@ -154,17 +149,19 @@ print(f"clips without a pitch estimate: labelled {np.isnan(labelled_pitch[:, 0])
 # does each feature group predict the mask?
 
 
-# ------------------------------------------------------------
-# mask information in each feature group
-# ------------------------------------------------------------
+#### mask information in each feature group ####
+# AUC = chance that a random positive gets a higher score than a random negative.
+# computed from ranks (mann-whitney), so no sklearn needed here
 def auc(scores, truth):
     # area under the ROC curve, from ranks
-    ranks = np.empty(len(scores))
+    # vars:
+    #   rk = rank of every score, 1 = lowest
+    rk = np.empty(len(scores))
     # AUC from the Mann-Whitney U statistic: the chance a random masked clip outranks a random
     # unmasked one
-    ranks[np.argsort(scores)] = np.arange(1, len(scores) + 1)
+    rk[np.argsort(scores)] = np.arange(1, len(scores) + 1)
     positive = truth == 1
-    return (ranks[positive].sum() - positive.sum() * (positive.sum() + 1) / 2) \
+    return (rk[positive].sum() - positive.sum() * (positive.sum() + 1) / 2) \
         / (positive.sum() * (~positive).sum())
 
 
@@ -201,9 +198,7 @@ for name, values in feature_groups.items():
 # contain different speakers)
 
 
-# ------------------------------------------------------------
-# k-means and silhouette, written in NumPy
-# ------------------------------------------------------------
+#### k-means and silhouette, written in NumPy ####
 def clustering_features(pitch, low):
     values = np.hstack([pitch, low])
     values = np.where(np.isnan(values), np.nanmedian(values, axis=0), values)
@@ -270,9 +265,7 @@ for k, (labelled_score, test_score) in silhouettes.items():
 # AdaBN on the test set
 
 
-# ------------------------------------------------------------
-# ensemble predictions and the per-cluster logit shift
-# ------------------------------------------------------------
+#### ensemble predictions and the per-cluster logit shift ####
 cnn, transformer = np.load(CNN_SWA_PROBABILITIES), np.load(TRANSFORMER_SWA_PROBABILITIES)
 sincnet, attention = np.load(SINCNET_LONG_PROBABILITIES), np.load(SINCNET_ATTENTION_PROBABILITIES)
 assert np.array_equal(cnn["labels"], labels), "label order differs from the saved predictions"
@@ -319,9 +312,7 @@ print(f"test clips predicted masked (AdaBN): {np.mean(test_probability >= 0.5):.
 # give (binomial), and the out-of-fold accuracy after the correction
 
 
-# ------------------------------------------------------------
-# does the clustering behave like balanced speakers on labelled data?
-# ------------------------------------------------------------
+#### does the clustering behave like balanced speakers on labelled data? ####
 rng = np.random.default_rng()
 check = {}
 print(" k   true mask fraction    spread (chance)   OOF acc, strength 0.5 / 1.0   random clusters")
@@ -345,9 +336,7 @@ for k in CLUSTER_COUNTS[1:]:
 # The test clusters' predicted mask fractions, and how many labels the correction would change
 
 
-# ------------------------------------------------------------
-# test clusters and the size of the correction
-# ------------------------------------------------------------
+#### test clusters and the size of the correction ####
 test_assignment = test_clusters[CHOSEN_K]
 test_fractions = np.array([(test_probability[test_assignment == c] >= 0.5).mean()
                            for c in range(CHOSEN_K)])
@@ -368,9 +357,7 @@ print(f"  one global shift instead (whole test set to {target:.1%}): "
 
 
 
-# ------------------------------------------------------------
-# silhouette, cluster balance, effect on OOF accuracy, test clusters
-# ------------------------------------------------------------
+#### silhouette, cluster balance, effect on OOF accuracy, test clusters ####
 figure, axes = plt.subplots(2, 2, figsize=(12, 8.5), constrained_layout=True)
 
 axis = axes[0, 0]

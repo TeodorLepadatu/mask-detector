@@ -58,7 +58,7 @@ domain-adversarial training, plus a fifth member built on Fisher vectors. That b
 ensemble to 0.856 public (0.841 private), 0.943 out of fold and an F1 of 0.937 on the validation set.
 The last step changed no model at all. A self-supervised network finds consecutive clips, the speakers
 are recovered from their voices, and each speaker's bias towards one class is removed. Averaged over
-ten speaker searches, this reached \best{0.911} public and \best{0.898} private, good for 2nd place.
+ten speaker searches, this reached \best{0.911} public and \best{0.898} private, good for 2nd place on the private leaderboard and 1st place on the public leaderboard.
 That final gain depends on how the test set was collected (Section~\ref{sec:exploit}); the detector on
 its own is at 0.856. Along the way I explain what every technique does and why I used it, and give the
 hyperparameter studies, the validation metrics and every submitted attempt, failures included.

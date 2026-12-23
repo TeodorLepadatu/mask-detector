@@ -1,6 +1,3 @@
-# try 3: try 1 plus SpecAugment, weight decay 1e-3 and early stopping
-# run: python scripts/try03_mask_detection_training.py
-
 import matplotlib
 
 matplotlib.use("Agg")     # figures are saved to files, never shown in a window
@@ -18,9 +15,7 @@ from torch import nn
 from torch.nn import functional as F
 from torch.utils.data import DataLoader, TensorDataset
 
-# ------------------------------------------------------------
-# paths and training settings
-# ------------------------------------------------------------
+##### paths and training settings
 # the repository root is the first folder (here or above) that holds train.txt
 ROOT_DIR = Path.cwd().resolve()
 if not (ROOT_DIR / "train.txt").exists():
@@ -44,6 +39,7 @@ REFIT_PLOT = OUTPUT_DIR / "refit_train_plus_validation.png"
 SAMPLE_RATE = 16_000  # every clip is 1 s of 16 kHz audio
 FFT_SIZE = 512
 HOP_SIZE = 160  # 10 ms between frames, so 101 frames per clip
+# TODO: 128 bins? 64 is what most examples use
 MEL_BINS = 64
 FOLDS = 5
 BATCH_SIZE = 64
@@ -70,9 +66,7 @@ DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 print(DEVICE)
 
 
-# ------------------------------------------------------------
-# read manifests and convert audio into mel-spectrograms
-# ------------------------------------------------------------
+##### read manifests and convert audio into mel-spectrograms
 def read_manifest(path, has_labels):
     # file names (and their 0/1 labels) from a manifest: train.txt lines are "name.wav,label",
     # test.txt lines are just "name.wav"
@@ -88,24 +82,31 @@ def read_manifest(path, has_labels):
 
 
 def load_audio(path):
-    with wave.open(str(path), "rb") as wav_file:
-        channels = wav_file.getnchannels()
-        sample_rate = wav_file.getframerate()
+    # vars:
+    #   wf = the opened wav file
+    #   n_channels = 1 = mono, 2 = stereo
+    #   sr = samples per second of this file (should be 16000 anyway)
+    #   t_old = time in seconds of every original sample
+    #   n_new = how many samples the clip has at 16 kHz
+    #   t_new = time in seconds of every new sample
+    with wave.open(str(path), "rb") as wf:
+        n_channels = wf.getnchannels()
+        sr = wf.getframerate()
         # 16-bit PCM samples, scaled to [-1, 1)
         audio = np.frombuffer(
-            wav_file.readframes(wav_file.getnframes()), dtype="<i2"
+            wf.readframes(wf.getnframes()), dtype="<i2"
         ).astype(np.float32) / 32768.0
 
     # stereo is averaged to mono
-    if channels > 1:
-        audio = audio.reshape(-1, channels).mean(axis=1)
+    if n_channels > 1:
+        audio = audio.reshape(-1, n_channels).mean(axis=1)
 
     # other sample rates are resampled by linear interpolation
-    if sample_rate != SAMPLE_RATE:
-        old_times = np.arange(audio.size) / sample_rate
-        new_size = round(audio.size * SAMPLE_RATE / sample_rate)
-        new_times = np.arange(new_size) / SAMPLE_RATE
-        audio = np.interp(new_times, old_times, audio).astype(np.float32)
+    if sr != SAMPLE_RATE:
+        t_old = np.arange(audio.size) / sr
+        n_new = round(audio.size * SAMPLE_RATE / sr)
+        t_new = np.arange(n_new) / SAMPLE_RATE
+        audio = np.interp(t_new, t_old, audio).astype(np.float32)
 
     # cut or zero-pad to exactly one second, so every clip has the same size
     if audio.size > SAMPLE_RATE:
@@ -115,38 +116,60 @@ def load_audio(path):
     return audio.astype(np.float32)
 
 
+# mel filterbank. took me a while to get this one: each row is a triangle over the fft bins,
+# and the triangles get wider for higher frequencies because of the log in the mel formula.
+# (if I forget again: plot filters[5] and filters[60])
 def make_mel_filterbank():
     # mel scale: m = 2595 log10(1 + f / 700). The bands are equally spaced in mel, so they are
     # narrow at low frequencies and wide at high ones, roughly like human hearing
-    mel_max = 2595.0 * np.log10(1.0 + (SAMPLE_RATE / 2) / 700.0)
-    mel_points = np.linspace(0.0, mel_max, MEL_BINS + 2)
-    hz_points = 700.0 * (10.0 ** (mel_points / 2595.0) - 1.0)
-    frequencies = np.linspace(0.0, SAMPLE_RATE / 2, FFT_SIZE // 2 + 1)
-    filters = np.zeros((MEL_BINS, len(frequencies)), dtype=np.float32)
+    # vars:
+    #   top_mel = the nyquist frequency (8 kHz) converted to mel
+    #   mel_pts = band edges, evenly spaced in mel
+    #   hz_pts = the same edges back in Hz (so NOT evenly spaced anymore)
+    #   fft_freqs = the frequency in Hz of every fft bin
+    #   fbank = the filterbank matrix, one row (triangle) per mel band
+    #   i = which mel band
+    #   up = left side of the triangle
+    #   down = right side of the triangle
+    top_mel = 2595.0 * np.log10(1.0 + (SAMPLE_RATE / 2) / 700.0)
+    mel_pts = np.linspace(0.0, top_mel, MEL_BINS + 2)
+    hz_pts = 700.0 * (10.0 ** (mel_pts / 2595.0) - 1.0)
+    fft_freqs = np.linspace(0.0, SAMPLE_RATE / 2, FFT_SIZE // 2 + 1)
+    fbank = np.zeros((MEL_BINS, len(fft_freqs)), dtype=np.float32)
+    # print(fbank.shape, fbank.max())
 
     # each filter is a triangle that rises from one band edge to the centre and falls to the next
-    for index in range(MEL_BINS):
-        low, center, high = hz_points[index : index + 3]
-        rising = (frequencies - low) / max(center - low, 1e-12)
-        falling = (high - frequencies) / max(high - center, 1e-12)
-        filters[index] = np.maximum(0.0, np.minimum(rising, falling))
+    for i in range(MEL_BINS):
+        low, center, high = hz_pts[i : i + 3]
+        up = (fft_freqs - low) / max(center - low, 1e-12)
+        down = (high - fft_freqs) / max(high - center, 1e-12)
+        fbank[i] = np.maximum(0.0, np.minimum(up, down))
 
-    return filters
+    return fbank
 
 
+# reflect padding so the first frame isn't half zeros (I think that's the reason everyone does it)
+# rfft only returns FFT_SIZE // 2 + 1 bins, the other half is a mirror image for real signals
+# the hann window fades each frame in/out, otherwise the hard cut at the edges adds fake frequencies
 def make_spectrogram(audio, filters):
     # pad by half a window so the first and last frames are centred on the clip's ends
-    padding = FFT_SIZE // 2
-    audio = np.pad(audio, (padding, padding), mode="reflect")
+    # vars:
+    #   pad = half a window, added at both ends
+    #   fft_out = complex fft of every frame (magnitude AND phase per bin)
+    #   pow_spec = |fft|^2 = energy per frequency bin, phase thrown away
+    #   mel_energy = energy summed inside each mel triangle
+    pad = FFT_SIZE // 2
+    audio = np.pad(audio, (pad, pad), mode="reflect")
     # overlapping windows of FFT_SIZE samples, one every HOP_SIZE samples
     frames = np.lib.stride_tricks.sliding_window_view(audio, FFT_SIZE)[::HOP_SIZE]
     # Hann window against spectral leakage, then the FFT
-    spectrum = np.fft.rfft(frames * np.hanning(FFT_SIZE), axis=1)
-    power = spectrum.real**2 + spectrum.imag**2
-    mel_power = power @ filters.T  # power summed inside each mel band
+    fft_out = np.fft.rfft(frames * np.hanning(FFT_SIZE), axis=1)
+    pow_spec = fft_out.real**2 + fft_out.imag**2
+    # print(pow_spec.shape)  # (frames, fft bins)
+    mel_energy = pow_spec @ filters.T  # power summed inside each mel band
     # log compresses the huge range of power values; the floor avoids log(0).
     # Shape (1, mel bins, frames): one input channel for the CNN
-    return np.log(np.maximum(mel_power, 1e-10)).T[np.newaxis].astype(np.float32)
+    return np.log(np.maximum(mel_energy, 1e-10)).T[np.newaxis].astype(np.float32)
 
 
 def load_spectrograms(directory, names, filters):
@@ -159,9 +182,7 @@ def load_spectrograms(directory, names, filters):
     return np.stack(spectrograms)
 
 
-# ------------------------------------------------------------
-# split the labelled data into balanced folds
-# ------------------------------------------------------------
+##### split the labelled data into balanced folds
 # stratified folds: masked and unmasked clips are dealt out separately, so every fold has the same
 # class balance
 def make_folds(labels):
@@ -177,9 +198,7 @@ def make_folds(labels):
     return [np.asarray(sorted(fold), dtype=np.int64) for fold in folds]
 
 
-# ------------------------------------------------------------
-# residual CNN for classifying a spectrogram
-# ------------------------------------------------------------
+##### residual CNN for classifying a spectrogram
 # Two 3x3 convolutions plus a shortcut (y = F(x) + x), then 2x2 max pooling that halves
 # both the frequency and the time axis. The shortcut makes deeper networks easier to train.
 class ResidualBlock(nn.Module):
@@ -233,9 +252,7 @@ class MaskCNN(nn.Module):
 
 
 
-# ------------------------------------------------------------
-# augmentation and plotting helpers
-# ------------------------------------------------------------
+##### augmentation and plotting helpers
 
 # training uses two augmentations, both on the normalized spectrogram and drawn anew for every clip
 # in every batch
@@ -266,8 +283,14 @@ def augment_spectrograms(spectrograms, speed=None, shift=None):
     )
 
 
+# the normalized spectrogram has mean 0, so 'blanking' a band = setting it to 0 = the average
 def spec_augment(spectrograms):
     # SpecAugment: mask random mel bands and time spans, independently per clip
+    # vars:
+    #   idx = row (or column) numbers of the spectrogram
+    #   w = how many rows/columns get blanked
+    #   s0 = first blanked row/column
+    #   hit = True where the mask falls
     batch_size, _, mel_bins, frames = spectrograms.shape
     device = spectrograms.device
     keep = torch.ones_like(spectrograms, dtype=torch.bool)
@@ -278,13 +301,13 @@ def spec_augment(spectrograms):
     ):
         # the same code draws the frequency masks and then the time masks; shape broadcasts the 1-D
         # mask over the other axis
-        positions = torch.arange(size, device=device).view(1, -1)
+        idx = torch.arange(size, device=device).view(1, -1)
         for _ in range(count):
-            width = torch.randint(0, max_width + 1, (batch_size, 1), device=device)
+            w = torch.randint(0, max_width + 1, (batch_size, 1), device=device)
             # a random start that keeps the mask inside the spectrogram
-            start = (torch.rand(batch_size, 1, device=device) * (size - width + 1)).floor()
-            band = (positions >= start) & (positions < start + width)
-            keep &= ~band.view(shape)
+            s0 = (torch.rand(batch_size, 1, device=device) * (size - w + 1)).floor()
+            hit = (idx >= s0) & (idx < s0 + w)
+            keep &= ~hit.view(shape)
 
     # 0 is the per-bin mean after normalization.
     return spectrograms.masked_fill(~keep, 0.0)
@@ -369,9 +392,7 @@ def plot_histories(histories, series, title, file_path, marker_epoch=None, marke
     plt.close("all")
 
 
-# ------------------------------------------------------------
-# training and evaluation for one epoch
-# ------------------------------------------------------------
+##### training and evaluation for one epoch
 def train_epoch(model, loader, optimizer, loss_function, mean, std):
     model.train()
     total_loss = 0.0
@@ -490,9 +511,7 @@ plot_augmentation_examples(
 
 
 
-# ------------------------------------------------------------
-# cross-validate on train.txt; score the fold ensemble on validation.txt
-# ------------------------------------------------------------
+##### cross-validate on train.txt; score the fold ensemble on validation.txt
 # each fold trains on 6400 clips and validates on the other 1600
 
 folds = make_folds(train_labels.numpy())
@@ -588,9 +607,7 @@ plot_histories(
     marker_label=f"median best epoch ({final_epochs})",
 )
 
-# ------------------------------------------------------------
-# refit 5 models on all labelled clips and predict the test set
-# ------------------------------------------------------------
+##### refit 5 models on all labelled clips and predict the test set
 all_features = torch.cat((train_features, validation_features))
 all_labels = torch.cat((train_labels, validation_labels))
 mean, std = normalization_stats(all_features)
@@ -646,9 +663,7 @@ plot_histories(
 )
 
 
-# ------------------------------------------------------------
-# average the 5 models' probabilities and write submission.csv
-# ------------------------------------------------------------
+##### average the 5 models' probabilities and write submission.csv
 average_predictions = np.mean(test_predictions, axis=0)
 test_labels = (average_predictions >= 0.5).astype(int)
 

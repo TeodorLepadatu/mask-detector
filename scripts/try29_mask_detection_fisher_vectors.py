@@ -1,7 +1,3 @@
-# try 29: member F, Fisher vectors (how each clip's sounds differ from a learned dictionary of
-# typical sounds) classified by an SVM, with pseudo-labels from submission 24's ensemble
-# run: python scripts/try29_mask_detection_fisher_vectors.py
-
 import matplotlib
 
 matplotlib.use("Agg")     # figures are saved to files, never shown in a window
@@ -84,6 +80,8 @@ BLUE, ORANGE, GRAY = "#257de0", "#f47230", "#9a9a9a"
 # ------------------------------------------------------------
 # to use exactly the same models, features and test-time augmentation as when a member was trained,
 # the definitions of its training script
+# runs the top part of another try's script so I get exactly the same model classes, augmentation and
+# TTA. a bit hacky, but copying all that code again would be worse
 def load_definitions(script_name):
     # run a training script's definition parts (everything above its end-of-definitions marker) in a
     # namespace
@@ -138,27 +136,46 @@ print(f"{LABELLED} labelled and {len(test_names)} test clips; submission 24 repr
 # ------------------------------------------------------------
 # 48 numbers per frame, for every clip
 # ------------------------------------------------------------
+# same triangles as the mel filterbank but equally spaced in Hz, so 3-8 kHz keeps its detail
+# (on the mel scale the high bands are very wide)
 def linear_filterbank():
-    frequencies = np.fft.rfftfreq(WINDOW, 1 / SAMPLE_RATE)
-    edges = np.linspace(0, SAMPLE_RATE / 2, BANDS + 2)
-    width = edges[1] - edges[0]
-    return np.clip(1 - np.abs(frequencies[None] - edges[1:-1, None]) / width, 0, None).astype(np.float32)
+    # vars:
+    #   freqs = Hz of every rfft bin
+    #   centers = triangle centres, equally spaced in Hz (first and last are dropped)
+    #   bw = distance between two centres = half a triangle
+    freqs = np.fft.rfftfreq(WINDOW, 1 / SAMPLE_RATE)
+    centers = np.linspace(0, SAMPLE_RATE / 2, BANDS + 2)
+    bw = centers[1] - centers[0]
+    return np.clip(1 - np.abs(freqs[None] - centers[1:-1, None]) / bw, 0, None).astype(np.float32)
 
 
+# basically MFCCs but on linear bands: log band energies -> dct -> keep 24 numbers.
+# deltas = how the 24 numbers change, regression over +-2 frames (formula copied from the usual
+# MFCC delta definition)
 def clip_frames(audio, filters, window):
     # (frames, 48) features and (frames, 40) band levels of a clip's non-silent frames
-    pieces = np.lib.stride_tricks.sliding_window_view(audio, WINDOW)[::HOP] * window
-    power = np.abs(np.fft.rfft(pieces, axis=1)) ** 2
-    level = 10 * np.log10(power.sum(axis=1) + 1e-8)
-    loud = level > level.max() - QUIET_LIMIT  # silent frames are left out
-    bands = np.log(power @ filters.T + 1e-8)
-    bands = bands - bands[loud].mean()
+    # vars:
+    #   frms = the clip cut into overlapping frames, already windowed
+    #   pow_spec = energy per frequency bin and frame
+    #   frame_db = loudness of every frame in dB
+    #   not_quiet = frames within QUIET_LIMIT dB of the loudest one
+    #   logb = log energy in each of the 40 linear bands
+    #   ceps = cepstrum = dct of logb, the first 24 coefficients (like MFCCs)
+    #   ceps_pad = ceps with 2 frames repeated at each end, for the deltas
+    #   deltas = how fast every coefficient changes (slope over +-2 frames)
+    frms = np.lib.stride_tricks.sliding_window_view(audio, WINDOW)[::HOP] * window
+    pow_spec = np.abs(np.fft.rfft(frms, axis=1)) ** 2
+    frame_db = 10 * np.log10(pow_spec.sum(axis=1) + 1e-8)
+    not_quiet = frame_db > frame_db.max() - QUIET_LIMIT  # silent frames are left out
+    # print(not_quiet.sum(), 'of', len(not_quiet), 'frames kept')
+    logb = np.log(pow_spec @ filters.T + 1e-8)
+    logb = logb - logb[not_quiet].mean()
     # cosine transform: the spectrum's shape in 24 numbers
-    shape = dct(bands, norm="ortho", axis=1)[:, :COEFFICIENTS]
-    padded = np.pad(shape, ((2, 2), (0, 0)), "edge")
+    ceps = dct(logb, norm="ortho", axis=1)[:, :COEFFICIENTS]
+    ceps_pad = np.pad(ceps, ((2, 2), (0, 0)), "edge")
     # regression slope over +-2 frames (delta features)
-    change = (2 * (padded[4:] - padded[:-4]) + (padded[3:-1] - padded[1:-3])) / 10
-    return np.hstack((shape, change))[loud].astype(np.float32), bands[loud].astype(np.float32)
+    deltas = (2 * (ceps_pad[4:] - ceps_pad[:-4]) + (ceps_pad[3:-1] - ceps_pad[1:-3])) / 10
+    return np.hstack((ceps, deltas))[not_quiet].astype(np.float32), logb[not_quiet].astype(np.float32)
 
 
 filters, window = linear_filterbank(), np.hanning(WINDOW).astype(np.float32)
@@ -186,29 +203,49 @@ def learn_dictionary():
     return mixture, center, scale
 
 
+# for every 'typical sound' (gaussian) of the dictionary: how far are this clip's frames from it,
+# and are they more/less spread out. I didn't fully derive the sqrt(weight)
+# normalisations myself
 def fisher_vector(clip, mixture, center, scale):
-    x = (clip - center) / scale
-    membership = mixture.predict_proba(x)                              # (frames, groups)
-    count = membership.sum(axis=0)[:, None]
-    total, squares = membership.T @ x, membership.T @ (x * x)
-    weight, mean, variance = mixture.weights_[:, None], mixture.means_, mixture.covariances_
+    # vars:
+    #   z = the clip's frames, standardised
+    #   resp = soft assignment of every frame to every gaussian (rows sum to 1)
+    #   n_k = how many frames each gaussian gets (soft count)
+    #   sum_x = sum of the frames assigned to each gaussian
+    #   sum_x2 = same but squared, needed for the spread
+    #   w = mixture weights of the gaussians
+    #   mu = means of the gaussians
+    #   var = variances (diagonal)
+    #   u = first half of the FV: frames' shift from each mean
+    #   v = second half: more or less spread than the gaussian
+    #   fv = the fisher vector (6144 numbers)
+    z = (clip - center) / scale
+    resp = mixture.predict_proba(z)                              # (frames, groups)
+    n_k = resp.sum(axis=0)[:, None]
+    sum_x, sum_x2 = resp.T @ z, resp.T @ (z * z)
+    w, mu, var = mixture.weights_[:, None], mixture.means_, mixture.covariances_
     # u_k: the frames' shift from the group's mean
-    shift = (total - count * mean) / np.sqrt(variance) / (len(x) * np.sqrt(weight))
+    u = (sum_x - n_k * mu) / np.sqrt(var) / (len(z) * np.sqrt(w))
     # v_k: are the frames more or less spread out than the group usually is?
-    spread = ((squares - 2 * total * mean + count * mean**2) / variance - count) / (len(x) * np.sqrt(2 * weight))
-    vector = np.concatenate((shift.ravel(), spread.ravel()))
+    v = ((sum_x2 - 2 * sum_x * mu + n_k * mu**2) / var - n_k) / (len(z) * np.sqrt(2 * w))
+    fv = np.concatenate((u.ravel(), v.ravel()))
+    # print(fv.shape, np.abs(fv).max())
     # signed square root, so a few large values don't dominate
-    vector = np.sign(vector) * np.sqrt(np.abs(vector))
-    return (vector / np.linalg.norm(vector)).astype(np.float32)
+    fv = np.sign(fv) * np.sqrt(np.abs(fv))
+    return (fv / np.linalg.norm(fv)).astype(np.float32)
 
 
+# kernel matrix for the SVM, computed once for all clips so every fold can reuse it
 def rbf_kernel(vectors):
-    for rows in (slice(0, LABELLED), slice(LABELLED, None)):           # centre each set separately
-        vectors[rows] -= vectors[rows].mean(axis=0)
+    # vars:
+    #   part = labelled rows or test rows
+    #   g = kernel width: 1 / (dims * variance), like sklearn's gamma='scale'
+    for part in (slice(0, LABELLED), slice(LABELLED, None)):           # centre each set separately
+        vectors[part] -= vectors[part].mean(axis=0)
     vectors /= np.linalg.norm(vectors, axis=1, keepdims=True)
     # RBF kernel exp(-gamma |a - b|^2); for unit vectors |a - b|^2 = 2 - 2 a.b
-    gamma = 1.0 / (vectors.shape[1] * vectors.var())
-    return np.exp(-gamma * np.clip(2.0 - 2.0 * (vectors @ vectors.T), 0, None)).astype(np.float32)
+    g = 1.0 / (vectors.shape[1] * vectors.var())
+    return np.exp(-g * np.clip(2.0 - 2.0 * (vectors @ vectors.T), 0, None)).astype(np.float32)
 
 
 kernel = np.zeros((len(frames), len(frames)), dtype=np.float32)
@@ -280,40 +317,61 @@ print(f"pseudo-labelled clips: {count} mask + {count} no mask = {len(pseudo_indi
 # SVMs on the Fisher vector kernel
 # ------------------------------------------------------------
 def svm_scores(training_rows, training_labels, *scored_rows):
-    svm = SVC(C=SVM_C, kernel="precomputed", cache_size=500).fit(kernel[np.ix_(training_rows, training_rows)], training_labels)
-    return [svm.decision_function(kernel[np.ix_(rows, training_rows)]) for rows in scored_rows]
+    # vars:
+    #   clf = the SVM, trained on the precomputed kernel
+    clf = SVC(C=SVM_C, kernel="precomputed", cache_size=500).fit(kernel[np.ix_(training_rows, training_rows)], training_labels)
+    return [clf.decision_function(kernel[np.ix_(rows, training_rows)]) for rows in scored_rows]
 
 
+# same folds as the networks. svm scores aren't probabilities, that's why platt scaling at the end
 def cross_validate(use_pseudo):
     # (out-of-fold, test) probabilities
-    extra_rows = pseudo_rows if use_pseudo else np.zeros(0, dtype=int)
-    extra_labels = pseudo_labels if use_pseudo else np.zeros(0, dtype=int)
-    oof, test = np.zeros(LABELLED), np.zeros(len(test_names))
+    # vars:
+    #   extra_idx = pseudo-labelled test clips (or nothing)
+    #   extra_y = their ensemble labels
+    #   oof_s = out-of-fold SVM scores
+    #   test_s = test scores averaged over the folds
+    #   train_idx = labelled clips not in the fold
+    #   fold_s = scores of the held-out fold
+    #   t_s = scores of the test clips from this fold's SVM
+    #   platt = logistic curve score -> probability (Platt scaling)
+    extra_idx = pseudo_rows if use_pseudo else np.zeros(0, dtype=int)
+    # print(len(extra_idx), 'pseudo-labelled clips added')
+    extra_y = pseudo_labels if use_pseudo else np.zeros(0, dtype=int)
+    oof_s, test_s = np.zeros(LABELLED), np.zeros(len(test_names))
     for fold_indices in folds:
-        training = np.setdiff1d(np.arange(LABELLED), fold_indices)
-        held_out, test_scores = svm_scores(np.concatenate((training, extra_rows)),
-                                           np.concatenate((labels[training], extra_labels)), fold_indices, test_rows)
-        oof[fold_indices] = held_out
-        test += test_scores / len(folds)
+        train_idx = np.setdiff1d(np.arange(LABELLED), fold_indices)
+        fold_s, t_s = svm_scores(np.concatenate((train_idx, extra_idx)),
+                                           np.concatenate((labels[train_idx], extra_y)), fold_indices, test_rows)
+        oof_s[fold_indices] = fold_s
+        test_s += t_s / len(folds)
     # an SVM's score is a distance, not a probability: a 2-parameter logistic curve fitted on
     # the out-of-fold scores turns it into one (Platt scaling)
-    curve = LogisticRegression().fit(oof[:, None], labels)
-    return curve.predict_proba(oof[:, None])[:, 1], curve.predict_proba(test[:, None])[:, 1]
+    platt = LogisticRegression().fit(oof_s[:, None], labels)
+    return platt.predict_proba(oof_s[:, None])[:, 1], platt.predict_proba(test_s[:, None])[:, 1]
 
 
 # A fair check on the test recordings: a model trained on a pseudo-labelled clip agrees with its
 # label
+# I don't have test labels, so: does F agree with the ensemble on its confident test clips, without
+# having trained on those clips? that's why the pseudo clips are split in two halves
 def test_agreement(use_pseudo):
     # agreement with the ensemble on its confident test clips, never scoring a clip that was trained
     # on
-    half = np.random.default_rng().integers(0, 2, len(pseudo_rows))
-    agree = np.zeros(len(pseudo_rows), dtype=bool)
-    for part in (0, 1):
-        other = half != part if use_pseudo else np.zeros(len(half), dtype=bool)
-        scores, = svm_scores(np.concatenate((np.arange(LABELLED), pseudo_rows[other])),
-                             np.concatenate((labels, pseudo_labels[other])), pseudo_rows[half == part])
-        agree[half == part] = (scores >= 0) == pseudo_labels[half == part]
-    return agree.mean()
+    # vars:
+    #   coin = random 0/1 for every pseudo-labelled clip
+    #   ok = does the model agree with the pseudo-label
+    #   h = which half is being predicted right now
+    #   use_rows = pseudo clips used for training (the other half)
+    #   s = SVM scores of the predicted half
+    coin = np.random.default_rng().integers(0, 2, len(pseudo_rows))
+    ok = np.zeros(len(pseudo_rows), dtype=bool)
+    for h in (0, 1):
+        use_rows = coin != h if use_pseudo else np.zeros(len(coin), dtype=bool)
+        s, = svm_scores(np.concatenate((np.arange(LABELLED), pseudo_rows[use_rows])),
+                             np.concatenate((labels, pseudo_labels[use_rows])), pseudo_rows[coin == h])
+        ok[coin == h] = (s >= 0) == pseudo_labels[coin == h]
+    return ok.mean()
 
 
 versions, agreement = {}, {}

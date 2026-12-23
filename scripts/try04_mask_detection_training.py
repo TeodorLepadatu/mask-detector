@@ -1,6 +1,3 @@
-# try 4: the residual CNN of try 1, made robust to new speakers and recording channels
-# run: python scripts/try04_mask_detection_training.py
-
 import matplotlib
 
 matplotlib.use("Agg")     # figures are saved to files, never shown in a window
@@ -20,9 +17,7 @@ from torch.utils.data import DataLoader, TensorDataset
 
 
 
-# ------------------------------------------------------------
-# paths and training settings
-# ------------------------------------------------------------
+# --- paths and training settings ---
 # the repository root is the first folder (here or above) that holds train.txt
 ROOT_DIR = Path.cwd().resolve()
 if not (ROOT_DIR / "train.txt").exists():
@@ -90,9 +85,7 @@ print(DEVICE)
 
 
 
-# ------------------------------------------------------------
-# read manifests and convert audio into mel-spectrograms
-# ------------------------------------------------------------
+# --- read manifests and convert audio into mel-spectrograms ---
 def read_manifest(path, has_labels):
     # file names (and their 0/1 labels) from a manifest: train.txt lines are "name.wav,label",
     # test.txt lines are just "name.wav"
@@ -108,23 +101,30 @@ def read_manifest(path, has_labels):
 
 
 def load_audio(path):
-    with wave.open(str(path), "rb") as wav_file:
-        channels = wav_file.getnchannels()
-        sample_rate = wav_file.getframerate()
+    # vars:
+    #   wf = the opened wav file
+    #   n_channels = 1 = mono, 2 = stereo
+    #   sr = samples per second of this file (should be 16000 anyway)
+    #   t_old = time in seconds of every original sample
+    #   n_new = how many samples the clip has at 16 kHz
+    #   t_new = time in seconds of every new sample
+    with wave.open(str(path), "rb") as wf:
+        n_channels = wf.getnchannels()
+        sr = wf.getframerate()
         # 16-bit PCM samples, scaled to [-1, 1)
         audio = np.frombuffer(
-            wav_file.readframes(wav_file.getnframes()), dtype="<i2"
+            wf.readframes(wf.getnframes()), dtype="<i2"
         ).astype(np.float32) / 32768.0
     # stereo is averaged to mono
-    if channels > 1:
-        audio = audio.reshape(-1, channels).mean(axis=1)
+    if n_channels > 1:
+        audio = audio.reshape(-1, n_channels).mean(axis=1)
 
     # other sample rates are resampled by linear interpolation
-    if sample_rate != SAMPLE_RATE:
-        old_times = np.arange(audio.size) / sample_rate
-        new_size = round(audio.size * SAMPLE_RATE / sample_rate)
-        new_times = np.arange(new_size) / SAMPLE_RATE
-        audio = np.interp(new_times, old_times, audio).astype(np.float32)
+    if sr != SAMPLE_RATE:
+        t_old = np.arange(audio.size) / sr
+        n_new = round(audio.size * SAMPLE_RATE / sr)
+        t_new = np.arange(n_new) / SAMPLE_RATE
+        audio = np.interp(t_new, t_old, audio).astype(np.float32)
 
     # cut or zero-pad to exactly one second, so every clip has the same size
     if audio.size > SAMPLE_RATE:
@@ -134,38 +134,60 @@ def load_audio(path):
     return audio.astype(np.float32)
 
 
+# mel filterbank. took me a while to get this one: each row is a triangle over the fft bins,
+# and the triangles get wider for higher frequencies because of the log in the mel formula.
+# (if I forget again: plot filters[5] and filters[60])
 def make_mel_filterbank():
     # mel scale: m = 2595 log10(1 + f / 700). The bands are equally spaced in mel, so they are
     # narrow at low frequencies and wide at high ones, roughly like human hearing
-    mel_max = 2595.0 * np.log10(1.0 + (SAMPLE_RATE / 2) / 700.0)
-    mel_points = np.linspace(0.0, mel_max, MEL_BINS + 2)
-    hz_points = 700.0 * (10.0 ** (mel_points / 2595.0) - 1.0)
-    frequencies = np.linspace(0.0, SAMPLE_RATE / 2, FFT_SIZE // 2 + 1)
-    filters = np.zeros((MEL_BINS, len(frequencies)), dtype=np.float32)
+    # vars:
+    #   top_mel = the nyquist frequency (8 kHz) converted to mel
+    #   mel_pts = band edges, evenly spaced in mel
+    #   hz_pts = the same edges back in Hz (so NOT evenly spaced anymore)
+    #   fft_freqs = the frequency in Hz of every fft bin
+    #   fbank = the filterbank matrix, one row (triangle) per mel band
+    #   i = which mel band
+    #   up = left side of the triangle
+    #   down = right side of the triangle
+    top_mel = 2595.0 * np.log10(1.0 + (SAMPLE_RATE / 2) / 700.0)
+    mel_pts = np.linspace(0.0, top_mel, MEL_BINS + 2)
+    hz_pts = 700.0 * (10.0 ** (mel_pts / 2595.0) - 1.0)
+    fft_freqs = np.linspace(0.0, SAMPLE_RATE / 2, FFT_SIZE // 2 + 1)
+    fbank = np.zeros((MEL_BINS, len(fft_freqs)), dtype=np.float32)
+    # print(fbank.shape, fbank.max())
 
     # each filter is a triangle that rises from one band edge to the centre and falls to the next
-    for index in range(MEL_BINS):
-        low, center, high = hz_points[index : index + 3]
-        rising = (frequencies - low) / max(center - low, 1e-12)
-        falling = (high - frequencies) / max(high - center, 1e-12)
-        filters[index] = np.maximum(0.0, np.minimum(rising, falling))
+    for i in range(MEL_BINS):
+        low, center, high = hz_pts[i : i + 3]
+        up = (fft_freqs - low) / max(center - low, 1e-12)
+        down = (high - fft_freqs) / max(high - center, 1e-12)
+        fbank[i] = np.maximum(0.0, np.minimum(up, down))
 
-    return filters
+    return fbank
 
 
+# reflect padding so the first frame isn't half zeros (I think that's the reason everyone does it)
+# rfft only returns FFT_SIZE // 2 + 1 bins, the other half is a mirror image for real signals
+# the hann window fades each frame in/out, otherwise the hard cut at the edges adds fake frequencies
 def make_spectrogram(audio, filters):
     # pad by half a window so the first and last frames are centred on the clip's ends
-    padding = FFT_SIZE // 2
-    audio = np.pad(audio, (padding, padding), mode="reflect")
+    # vars:
+    #   pad = half a window, added at both ends
+    #   fft_out = complex fft of every frame (magnitude AND phase per bin)
+    #   pow_spec = |fft|^2 = energy per frequency bin, phase thrown away
+    #   mel_energy = energy summed inside each mel triangle
+    pad = FFT_SIZE // 2
+    audio = np.pad(audio, (pad, pad), mode="reflect")
     # overlapping windows of FFT_SIZE samples, one every HOP_SIZE samples
     frames = np.lib.stride_tricks.sliding_window_view(audio, FFT_SIZE)[::HOP_SIZE]
     # Hann window against spectral leakage, then the FFT
-    spectrum = np.fft.rfft(frames * np.hanning(FFT_SIZE), axis=1)
-    power = spectrum.real**2 + spectrum.imag**2
-    mel_power = power @ filters.T  # power summed inside each mel band
+    fft_out = np.fft.rfft(frames * np.hanning(FFT_SIZE), axis=1)
+    pow_spec = fft_out.real**2 + fft_out.imag**2
+    # print(pow_spec.shape)  # (frames, fft bins)
+    mel_energy = pow_spec @ filters.T  # power summed inside each mel band
     # log compresses the huge range of power values; the floor avoids log(0).
     # Shape (1, mel bins, frames): one input channel for the CNN
-    return np.log(np.maximum(mel_power, 1e-10)).T[np.newaxis].astype(np.float32)
+    return np.log(np.maximum(mel_energy, 1e-10)).T[np.newaxis].astype(np.float32)
 
 
 def load_spectrograms(directory, names, filters):
@@ -179,9 +201,7 @@ def load_spectrograms(directory, names, filters):
 
 
 
-# ------------------------------------------------------------
-# split the labelled data into balanced folds
-# ------------------------------------------------------------
+# --- split the labelled data into balanced folds ---
 # stratified folds: masked and unmasked clips are dealt out separately, so every fold has the same
 # class balance
 def make_folds(labels):
@@ -198,15 +218,13 @@ def make_folds(labels):
 
 
 
-# ------------------------------------------------------------
-# residual CNN for classifying a spectrogram
-# ------------------------------------------------------------
+# --- residual CNN for classifying a spectrogram ---
 # the activation used everywhere in the CNN; leaky ReLU keeps a small slope (0.01) for
 # negative inputs, so no unit can get stuck at zero
 def make_activation():
     if ACTIVATION == "relu":
         return nn.ReLU(inplace=True)
-    return nn.LeakyReLU(0.01, inplace=True)                  # "leaky_relu"
+    return nn.LeakyReLU(0.01, inplace=True)                  
 
 
 # Two 3x3 convolutions plus a shortcut (y = F(x) + x), then 2x2 max pooling that halves
@@ -225,7 +243,6 @@ class ResidualBlock(nn.Module):
         if input_channels == output_channels:
             self.skip = nn.Identity()
         else:
-            # a 1x1 convolution matches the channel count when it changes
             self.skip = nn.Sequential(
                 nn.Conv2d(input_channels, output_channels, 1, bias=False),
                 nn.BatchNorm2d(output_channels),
@@ -263,26 +280,42 @@ class MaskCNN(nn.Module):
 # all augmentations are drawn anew for every clip in every batch
 
 
-# ------------------------------------------------------------
-# augmentation helpers
-# ------------------------------------------------------------
+# --- augmentation helpers ---
+# "fake microphone". a mic/room is basically a fixed EQ, and in log power an EQ is just a curve you
+# ADD to every frame. so a random smooth curve here ~ same clip recorded with another mic.
+# TILT_RANGE = 1 is natural log units -> about +-2.2 dB at the two ends (4.3 dB end to end)
 def random_eq(batch_size, mel_bins, device):
     # random spectral tilt + smooth EQ curve, shape (batch, 1, mel_bins, 1), log units
     # position along the mel axis, from -0.5 (lowest band) to 0.5 (highest)
-    position = torch.linspace(-0.5, 0.5, mel_bins, device=device).view(1, -1)
+    # vars:
+    #   pos = where each band is on the mel axis, -0.5 (low) .. 0.5 (high)
+    #   curve = the random EQ curve in log power, starts as a straight line (tilt)
+    #   amp = height of one cosine bump
+    #   ph = where that bump starts
+    pos = torch.linspace(-0.5, 0.5, mel_bins, device=device).view(1, -1)
     tilt = torch.empty(batch_size, 1, device=device).uniform_(-TILT_RANGE, TILT_RANGE)
-    gain = tilt * position  # a straight line: louder highs and quieter lows, or the reverse
+    curve = tilt * pos  # a straight line: louder highs and quieter lows, or the reverse
     # plus 3 cosines of growing frequency and shrinking amplitude: a smooth random EQ curve
     for k in (1, 2, 3):
-        amplitude = torch.empty(batch_size, 1, device=device).uniform_(-EQ_AMPLITUDE, EQ_AMPLITUDE) / k
-        phase = torch.rand(batch_size, 1, device=device) * 2 * np.pi
-        gain = gain + amplitude * torch.cos(np.pi * k * (position + 0.5) + phase)
+        amp = torch.empty(batch_size, 1, device=device).uniform_(-EQ_AMPLITUDE, EQ_AMPLITUDE) / k
+        ph = torch.rand(batch_size, 1, device=device) * 2 * np.pi
+        curve = curve + amp * torch.cos(np.pi * k * (pos + 0.5) + ph)
     # added to the log power, i.e. a gain in every band
-    return gain.view(batch_size, 1, mel_bins, 1)
+    return curve.view(batch_size, 1, mel_bins, 1)
 
 
+# frequency warp ~ different vocal tract length (shorter tract = everything a bit higher).
+# grid_sample does time stretch + shift + freq warp in one go, took some trial and error with
+# the coordinates (grid_sample wants -1..1)
 def warp_spectrograms(spectrograms, speed=None, shift=None, freq_scale=None):
     # time stretch + time shift + frequency warp in a single grid_sample
+    # vars:
+    #   t_idx = frame numbers 0, 1, 2, ...
+    #   m_idx = mel band numbers 0, 1, 2, ...
+    #   t_src = which (fractional) frame of the original we read for every output frame
+    #   m_src = same for the mel bands (this is the frequency warp)
+    #   gx = t_src rescaled to -1..1 because grid_sample wants that
+    #   gy = m_src rescaled to -1..1
     batch_size, _, mel_bins, frames = spectrograms.shape
     device = spectrograms.device
 
@@ -299,22 +332,28 @@ def warp_spectrograms(spectrograms, speed=None, shift=None, freq_scale=None):
         return value.expand(batch_size).view(-1, 1)
 
     speed, shift, freq_scale = per_clip(speed), per_clip(shift), per_clip(freq_scale)
-    time_axis = torch.arange(frames, device=device).float().view(1, -1)
-    mel_axis = torch.arange(mel_bins, device=device).float().view(1, -1)
-    source_time = (time_axis - shift) * speed                     # (batch, frames)
-    source_mel = mel_axis / freq_scale                            # (batch, mel_bins)
+    t_idx = torch.arange(frames, device=device).float().view(1, -1)
+    m_idx = torch.arange(mel_bins, device=device).float().view(1, -1)
+    t_src = (t_idx - shift) * speed                     # (batch, frames)
+    m_src = m_idx / freq_scale                            # (batch, mel_bins)
     # grid_sample reads the input at these positions, given in [-1, 1]
-    x_grid = (2.0 * source_time / max(frames - 1, 1) - 1.0).view(batch_size, 1, frames)
-    y_grid = (2.0 * source_mel / max(mel_bins - 1, 1) - 1.0).view(batch_size, mel_bins, 1)
+    gx = (2.0 * t_src / max(frames - 1, 1) - 1.0).view(batch_size, 1, frames)
+    gy = (2.0 * m_src / max(mel_bins - 1, 1) - 1.0).view(batch_size, mel_bins, 1)
     grid = torch.stack(
-        (x_grid.expand(-1, mel_bins, -1), y_grid.expand(-1, -1, frames)), dim=-1
+        (gx.expand(-1, mel_bins, -1), gy.expand(-1, -1, frames)), dim=-1
     )
     # zeros = the per-bin mean after normalization
     return F.grid_sample(spectrograms, grid, padding_mode="zeros", align_corners=True)
 
 
+# the normalized spectrogram has mean 0, so 'blanking' a band = setting it to 0 = the average
 def spec_augment(spectrograms):
     # SpecAugment: mask random mel bands and time spans, independently per clip
+    # vars:
+    #   idx = row (or column) numbers of the spectrogram
+    #   w = how many rows/columns get blanked
+    #   s0 = first blanked row/column
+    #   hit = True where the mask falls
     batch_size, _, mel_bins, frames = spectrograms.shape
     device = spectrograms.device
     keep = torch.ones_like(spectrograms, dtype=torch.bool)
@@ -323,12 +362,12 @@ def spec_augment(spectrograms):
         (FREQ_MASKS, FREQ_MASK_WIDTH, mel_bins, (batch_size, 1, mel_bins, 1)),
         (TIME_MASKS, TIME_MASK_WIDTH, frames, (batch_size, 1, 1, frames)),
     ):
-        positions = torch.arange(size, device=device).view(1, -1)
+        idx = torch.arange(size, device=device).view(1, -1)
         for _ in range(count):
-            width = torch.randint(0, max_width + 1, (batch_size, 1), device=device)
-            start = (torch.rand(batch_size, 1, device=device) * (size - width + 1)).floor()
-            band = (positions >= start) & (positions < start + width)
-            keep &= ~band.view(shape)
+            w = torch.randint(0, max_width + 1, (batch_size, 1), device=device)
+            s0 = (torch.rand(batch_size, 1, device=device) * (size - w + 1)).floor()
+            hit = (idx >= s0) & (idx < s0 + w)
+            keep &= ~hit.view(shape)
 
     return spectrograms.masked_fill(~keep, 0.0)
 
@@ -341,9 +380,7 @@ def augment_batch(raw, mean, std):
 
 
 
-# ------------------------------------------------------------
-# plotting helpers
-# ------------------------------------------------------------
+# --- plotting helpers ---
 def plot_augmentation_examples(features, labels, mean, std, file_path):
     # two clips per class: the original next to each augmentation
     generator = np.random.default_rng()
@@ -445,9 +482,7 @@ def plot_histories(histories, series, title, file_path, marker_epoch=None, marke
 # prediction comes in three variants
 
 
-# ------------------------------------------------------------
-# training, evaluation, and inference
-# ------------------------------------------------------------
+# --- training, evaluation, and inference ---
 def train_epoch(model, loader, optimizer, loss_function, mean, std):
     model.train()
     total_loss = 0.0
@@ -487,7 +522,6 @@ def evaluate(model, loader, loss_function, mean, std):
             total_loss += loss_function(logits, labels).item() * labels.size(0)
             correct += ((logits >= 0) == labels.bool()).sum().item()
             total += labels.size(0)
-            # sigmoid turns the logit into the probability of a mask
             probabilities.extend(torch.sigmoid(logits).cpu().numpy())
 
     return total_loss / total, correct / total, np.asarray(probabilities)
@@ -514,6 +548,8 @@ def predict_tta(model, spectrograms, mean, std):
     return np.mean([predict(model, spectrograms, mean, std, view) for view in TTA_VIEWS], axis=0)
 
 
+# AdaBN: no training, no labels. just let every batchnorm layer re-measure its mean/var on the
+# test clips. sounded too simple to do anything
 def adapt_batchnorm(model, spectrograms, mean, std):
     # AdaBN: copy of the model with BatchNorm statistics re-estimated on these clips
     adapted = copy.deepcopy(model)
@@ -572,9 +608,7 @@ def accuracy(probabilities, labels, threshold=0.5):
 # ===== end of definitions: everything below loads the data and trains =====
 
 
-# ------------------------------------------------------------
-# load every split once and show what the augmentation does
-# ------------------------------------------------------------
+# --- load every split once and show what the augmentation does ---
 OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 
 train_names, train_labels = read_manifest(TRAIN_LABELS, has_labels=True)
@@ -608,9 +642,7 @@ plot_eq_curves(EQ_PLOT)
 # train.txt and validation.txt are combined (they come from the same speakers)
 
 
-# ------------------------------------------------------------
-# 5-fold CV on train + validation; the fold models predict the test set
-# ------------------------------------------------------------
+# --- 5-fold CV on train + validation; the fold models predict the test set ---
 all_features = torch.cat((train_features, validation_features))
 all_labels = torch.cat((train_labels, validation_labels))
 folds = make_folds(all_labels.numpy())
@@ -717,9 +749,7 @@ plot_histories(
 # picks the one written to submission4.csv. All variants are saved for later scripts.
 
 
-# ------------------------------------------------------------
-# average the 5 models and write the chosen variant to submission4.csv
-# ------------------------------------------------------------
+# --- average the 5 models and write the chosen variant to submission4.csv ---
 prior = all_labels.mean().item()
 probabilities = {variant: np.mean(values, axis=0) for variant, values in test_predictions.items()}
 # threshold at which the predicted mask fraction equals the labelled one (51.2%)

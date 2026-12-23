@@ -1,7 +1,3 @@
-# try 7b: SincNet trained with 5-fold CV, SWA and mixup on a long schedule, in the 3-model ensemble
-# of try 6
-# run: python scripts/try07b_mask_detection_sincnet_cv_long.py
-
 import matplotlib
 
 matplotlib.use("Agg")     # figures are saved to files, never shown in a window
@@ -76,6 +72,7 @@ EPOCHS = 200                 # per fold, fixed: SWA replaces early stopping
 LEARNING_RATE = 1e-3         # peak, after warmup; cosine -> SWA_LEARNING_RATE
 SWA_START = 160              # weights of every epoch after this one are averaged (161-200)
 SWA_LEARNING_RATE = 2e-4     # constant learning rate during averaging
+# never tuned this one, 0.2-0.4 seems to be what people use
 MIXUP_ALPHA = 0.4            # mixing weight ~ Beta(0.4, 0.4); 0 turns mixup off
 WARMUP_EPOCHS = 3
 WEIGHT_DECAY = 5e-4          # as tries 4 and 6; not applied to biases, norms or sinc cutoffs
@@ -127,23 +124,30 @@ def read_manifest(path, has_labels):
 
 
 def load_audio(path):
-    with wave.open(str(path), "rb") as wav_file:
-        channels = wav_file.getnchannels()
-        sample_rate = wav_file.getframerate()
+    # vars:
+    #   wf = the opened wav file
+    #   n_channels = 1 = mono, 2 = stereo
+    #   sr = samples per second of this file (should be 16000 anyway)
+    #   t_old = time in seconds of every original sample
+    #   n_new = how many samples the clip has at 16 kHz
+    #   t_new = time in seconds of every new sample
+    with wave.open(str(path), "rb") as wf:
+        n_channels = wf.getnchannels()
+        sr = wf.getframerate()
         # 16-bit PCM samples, scaled to [-1, 1)
         audio = np.frombuffer(
-            wav_file.readframes(wav_file.getnframes()), dtype="<i2"
+            wf.readframes(wf.getnframes()), dtype="<i2"
         ).astype(np.float32) / 32768.0
     # stereo is averaged to mono
-    if channels > 1:
-        audio = audio.reshape(-1, channels).mean(axis=1)
+    if n_channels > 1:
+        audio = audio.reshape(-1, n_channels).mean(axis=1)
 
     # other sample rates are resampled by linear interpolation
-    if sample_rate != SAMPLE_RATE:
-        old_times = np.arange(audio.size) / sample_rate
-        new_size = round(audio.size * SAMPLE_RATE / sample_rate)
-        new_times = np.arange(new_size) / SAMPLE_RATE
-        audio = np.interp(new_times, old_times, audio).astype(np.float32)
+    if sr != SAMPLE_RATE:
+        t_old = np.arange(audio.size) / sr
+        n_new = round(audio.size * SAMPLE_RATE / sr)
+        t_new = np.arange(n_new) / SAMPLE_RATE
+        audio = np.interp(t_new, t_old, audio).astype(np.float32)
 
     # cut or zero-pad to exactly one second, so every clip has the same size
     if audio.size > SAMPLE_RATE:
@@ -180,6 +184,7 @@ def make_folds(labels):
 # ------------------------------------------------------------
 # SincNet-style network (implemented here; nothing pretrained)
 # ------------------------------------------------------------
+# 2595 and 700 are just the standard mel constants, didn't derive them
 def hz_to_mel(hz):
     return 2595.0 * np.log10(1.0 + hz / 700.0)
 
@@ -188,11 +193,20 @@ def mel_to_hz(mel):
     return 700.0 * (10.0 ** (mel / 2595.0) - 1.0)
 
 
-# SincNet's first layer (Ravanelli & Bengio, 2018), written from scratch
+# SincNet's first layer, written from scratch
+# SincNet's first layer. a band-pass filter is (low-pass at high) - (low-pass at low), and an
+# ideal low-pass is a sinc, so each filter only needs 2 numbers (the cutoffs) instead of 251 taps.
+# hamming window on top because a cut-off sinc ripples a lot (gibbs?)
 class SincConv(nn.Module):
     # band-pass filterbank whose only learned parameters are each filter's cutoffs
 
     def __init__(self, filters, kernel_size, sample_rate, min_low_hz, min_band_hz):
+        # vars:
+        #   f_top = highest frequency the bands may start from
+        #   band_edges = initial cutoffs in Hz, mel spaced
+        #   half_len = half the filter length (the filters are symmetric)
+        #   t = time in seconds of the left half of the filter taps
+        #   win = left half of a hamming window
         super().__init__()
         self.kernel_size = kernel_size
         self.sample_rate = sample_rate
@@ -200,53 +214,70 @@ class SincConv(nn.Module):
         self.min_band_hz = min_band_hz
 
         # initial bands: mel-spaced and adjacent, from min_low_hz up to Nyquist
-        top = sample_rate / 2 - (min_low_hz + min_band_hz)
+        f_top = sample_rate / 2 - (min_low_hz + min_band_hz)
         # initial band edges: equally spaced on the mel scale
-        edges = mel_to_hz(np.linspace(hz_to_mel(min_low_hz), hz_to_mel(top), filters + 1))
+        band_edges = mel_to_hz(np.linspace(hz_to_mel(min_low_hz), hz_to_mel(f_top), filters + 1))
         # the cutoffs are stored in kHz: Adam moves a parameter by about the learning rate per
         # step, so in Hz they would barely move
-        self.low_khz = nn.Parameter(torch.tensor(edges[:-1] / 1000, dtype=torch.float32).view(-1, 1))
-        self.band_khz = nn.Parameter(torch.tensor(np.diff(edges) / 1000, dtype=torch.float32).view(-1, 1))
+        self.low_khz = nn.Parameter(torch.tensor(band_edges[:-1] / 1000, dtype=torch.float32).view(-1, 1))
+        self.band_khz = nn.Parameter(torch.tensor(np.diff(band_edges) / 1000, dtype=torch.float32).view(-1, 1))
 
-        half = (kernel_size - 1) // 2
+        half_len = (kernel_size - 1) // 2
         # the kernel is symmetric, so only its left half is computed; t < 0 in seconds
-        time = torch.arange(-half, 0, dtype=torch.float32).view(1, -1) / sample_rate
-        window = torch.hamming_window(kernel_size, periodic=False)[:half].view(1, -1)
-        self.register_buffer("angular_time", 2 * np.pi * time)    # 2*pi*t, left half only
-        self.register_buffer("window", window)
+        t = torch.arange(-half_len, 0, dtype=torch.float32).view(1, -1) / sample_rate
+        win = torch.hamming_window(kernel_size, periodic=False)[:half_len].view(1, -1)
+        self.register_buffer("angular_time", 2 * np.pi * t)    # 2*pi*t, left half only
+        self.register_buffer("window", win)
 
+    # abs() so the network can't learn negative frequencies, and min_band_hz so low < high always
     def cutoffs(self):
         # low and high cutoff of every filter, in Hz, shape (filters, 1)
         # abs and the minimums keep every band valid
-        low = self.min_low_hz + 1000 * self.low_khz.abs()
-        high = torch.clamp(low + self.min_band_hz + 1000 * self.band_khz.abs(),
+        # vars:
+        #   f_lo = low cutoff of every filter in Hz
+        #   f_hi = high cutoff in Hz
+        f_lo = self.min_low_hz + 1000 * self.low_khz.abs()
+        f_hi = torch.clamp(f_lo + self.min_band_hz + 1000 * self.band_khz.abs(),
                            self.min_low_hz, self.sample_rate / 2)
-        return low, high
+        return f_lo, f_hi
 
+    # sin(x)/x is 0/0 at t = 0, the limit there is the 'center' value (that's why it's done separately)
     def kernels(self):
-        low, high = self.cutoffs()
-        band = high - low
+        # vars:
+        #   f_lo = low cutoffs (Hz)
+        #   f_hi = high cutoffs (Hz)
+        #   bw = bandwidth = f_hi - f_lo
+        #   left_half = left half of every filter: sinc(f_hi) - sinc(f_lo), windowed
+        #   mid = value at t = 0 (the limit of the formula, since it's 0/0 there)
+        #   k = the full filters, shape (filters, 1, taps)
+        f_lo, f_hi = self.cutoffs()
+        bw = f_hi - f_lo
         # the filters are symmetric: compute the left half and mirror it
-        left = (torch.sin(high * self.angular_time) - torch.sin(low * self.angular_time)) \
+        left_half = (torch.sin(f_hi * self.angular_time) - torch.sin(f_lo * self.angular_time)) \
             / (self.angular_time / 2) * self.window
-        center = 2 * band  # the value at t = 0 (the limit of the formula)
-        # left half, centre, mirrored right half; divided by the centre value as in the original
-        # SincNet, so narrow filters have a higher gain (the BatchNorm after the layer evens this out)
-        kernels = torch.cat((left, center, left.flip(1)), dim=1) / (2 * band)
-        return kernels.unsqueeze(1)                              # (filters, 1, kernel_size)
+        mid = 2 * bw  # the value at t = 0 (the limit of the formula)
+        # left half, centre, mirrored right half; divided by the centre value, so narrow
+        # filters have a higher gain (the BatchNorm after the layer evens this out)
+        k = torch.cat((left_half, mid, left_half.flip(1)), dim=1) / (2 * bw)
+        return k.unsqueeze(1)                              # (filters, 1, kernel_size)
 
     def forward(self, audio):                                    # (batch, 1, samples)
-        # Same result as F.conv1d(audio, kernels, padding=kernel_size // 2), computed
-        # by FFT: a 251-tap direct convolution over 16000 samples is very slow on GPU.
-        samples = audio.shape[-1]
-        # the convolution is done as a product of FFTs: the same output as a 251-tap convolution,
-        # but about 16x faster on the GPU
-        size = 1 << (samples + self.kernel_size - 2).bit_length()   # power of 2 >= linear length
-        spectrum = torch.fft.rfft(audio, n=size)                    # (batch, 1, bins)
-        response = torch.fft.rfft(self.kernels(), n=size)           # (filters, 1, bins)
-        filtered = torch.fft.irfft(spectrum * response.transpose(0, 1), n=size)
-        half = self.kernel_size // 2
-        return filtered[..., half : half + samples]                 # (batch, filters, samples)
+        # vars:
+        #   n = 16000
+        #   n_fft = fft length, power of 2 and long enough that nothing wraps around
+        #   audio_fft = fft of the clip
+        #   filt_fft = fft of every filter (= its frequency response)
+        #   out = convolution result, computed as a product of ffts
+        #   h = half the filter length, to crop the output back to 16000
+        n = audio.shape[-1]
+        # conv1d with 251 taps over 16000 samples was really slow on my laptop gpu. multiplying
+        # ffts gives the same result (convolution theorem) and is ~16x faster
+        n_fft = 1 << (n + self.kernel_size - 2).bit_length()   # power of 2 >= linear length
+        audio_fft = torch.fft.rfft(audio, n=n_fft)                    # (batch, 1, bins)
+        filt_fft = torch.fft.rfft(self.kernels(), n=n_fft)           # (filters, 1, bins)
+        out = torch.fft.irfft(audio_fft * filt_fft.transpose(0, 1), n=n_fft)
+        h = self.kernel_size // 2
+        return out[..., h : h + n]                 # (batch, filters, samples)
 
 
 # the 1-D version of the residual block: two convolutions over time, a shortcut, max pooling
@@ -264,7 +295,6 @@ class ResidualBlock1d(nn.Module):
         if input_channels == output_channels:
             self.skip = nn.Identity()
         else:
-            # a 1x1 convolution matches the channel count when it changes
             self.skip = nn.Sequential(
                 nn.Conv1d(input_channels, output_channels, 1, bias=False),
                 nn.BatchNorm1d(output_channels),
@@ -316,56 +346,94 @@ print(f"SincNet: {sum(p.numel() for p in SincNet().parameters()):,} parameters "
 # ------------------------------------------------------------
 # waveform augmentation helpers
 # ------------------------------------------------------------
+# DC first, otherwise the offset would count as loudness in the RMS
+# clamp so an (almost) silent clip doesn't divide by zero
 def normalize_loudness(audio):
-    # remove DC and scale every clip to unit RMS
     audio = audio - audio.mean(dim=1, keepdim=True)
-    # unit RMS: every clip gets the same overall loudness
+    # unit RMS = same overall loudness for every clip
     return audio / audio.pow(2).mean(dim=1, keepdim=True).sqrt().clamp_min(1e-4)
 
 
+# where every rfft bin sits on the mel axis (-0.5 .. 0.5), so that the EQ curves on the waveform
+# are the same shape as the ones the spectrogram models get
 def mel_position(bins, device):
     # position of each rFFT bin on the mel axis, from -0.5 (0 Hz) to 0.5 (Nyquist)
-    frequencies = torch.linspace(0, SAMPLE_RATE / 2, bins, device=device)
-    mel = 2595.0 * torch.log10(1.0 + frequencies / 700.0)
-    return (mel / mel[-1] - 0.5).view(1, -1)
+    # vars:
+    #   freqs = Hz of every rfft bin
+    #   mels = the same in mel
+    freqs = torch.linspace(0, SAMPLE_RATE / 2, bins, device=device)
+    mels = 2595.0 * torch.log10(1.0 + freqs / 700.0)
+    return (mels / mels[-1] - 0.5).view(1, -1)
 
 
+# "fake microphone". a mic/room is basically a fixed EQ, and in log power an EQ is just a curve you
+# ADD to every frame. so a random smooth curve here ~ same clip recorded with another mic.
+# TILT_RANGE = 1 is natural log units -> about +-2.2 dB at the two ends (4.3 dB end to end)
 def random_eq(batch_size, position):
     # random tilt + smooth EQ curve over the mel axis, natural-log power units (as try 4)
+    # vars:
+    #   curve = the random EQ curve in log power, starts as a straight line (tilt)
+    #   amp = height of one cosine bump
+    #   ph = where that bump starts
     device = position.device
     tilt = torch.empty(batch_size, 1, device=device).uniform_(-TILT_RANGE, TILT_RANGE)
-    gain = tilt * position  # a straight line: louder highs and quieter lows, or the reverse
+    curve = tilt * position  # a straight line: louder highs and quieter lows, or the reverse
     # plus 3 cosines of growing frequency and shrinking amplitude: a smooth random EQ curve
     for k in (1, 2, 3):
-        amplitude = torch.empty(batch_size, 1, device=device).uniform_(-EQ_AMPLITUDE, EQ_AMPLITUDE) / k
-        phase = torch.rand(batch_size, 1, device=device) * 2 * np.pi
-        gain = gain + amplitude * torch.cos(np.pi * k * (position + 0.5) + phase)
-    return gain
+        amp = torch.empty(batch_size, 1, device=device).uniform_(-EQ_AMPLITUDE, EQ_AMPLITUDE) / k
+        ph = torch.rand(batch_size, 1, device=device) * 2 * np.pi
+        curve = curve + amp * torch.cos(np.pi * k * (position + 0.5) + ph)
+    return curve
 
 
 # SpecAugment on audio: zero one random band of the spectrum
+# specaugment-like: kill one random band. note to self: for waveforms this is done on the
+# spectrum (rfft bins), not by actually filtering in the time domain
 def frequency_mask(batch_size, position):
+    # vars:
+    #   w = width of the blanked band, as a fraction of the mel axis
+    #   s0 = where the band starts
     keep = torch.ones(batch_size, position.shape[1], dtype=torch.bool, device=position.device)
     for _ in range(FREQ_MASKS):
-        width = torch.rand(batch_size, 1, device=position.device) * FREQ_MASK_FRACTION
-        start = torch.rand(batch_size, 1, device=position.device) * (1 - width) - 0.5
-        keep &= ~((position >= start) & (position < start + width))
+        w = torch.rand(batch_size, 1, device=position.device) * FREQ_MASK_FRACTION
+        s0 = torch.rand(batch_size, 1, device=position.device) * (1 - w) - 0.5
+        keep &= ~((position >= s0) & (position < s0 + w))
     return keep
 
 
 # and silence one random time span of up to 100 ms
+# silence one random piece of the clip (up to TIME_MASK_SAMPLES samples)
 def time_mask(audio):
+    # vars:
+    #   idx = sample numbers 0 .. 15999
+    #   w = length of the silenced piece, in samples
+    #   s0 = where it starts
     batch_size, samples = audio.shape
-    positions = torch.arange(samples, device=audio.device).view(1, -1)
+    idx = torch.arange(samples, device=audio.device).view(1, -1)
     for _ in range(TIME_MASKS):
-        width = torch.randint(0, TIME_MASK_SAMPLES + 1, (batch_size, 1), device=audio.device)
-        start = (torch.rand(batch_size, 1, device=audio.device) * (samples - width + 1)).floor()
-        audio = audio.masked_fill((positions >= start) & (positions < start + width), 0.0)
+        w = torch.randint(0, TIME_MASK_SAMPLES + 1, (batch_size, 1), device=audio.device)
+        s0 = (torch.rand(batch_size, 1, device=audio.device) * (samples - w + 1)).floor()
+        audio = audio.masked_fill((idx >= s0) & (idx < s0 + w), 0.0)
     return audio
 
 
+# speed change = read the waveform at stretched positions. plain linear interpolation smears the
+# high frequencies (exactly where the mask is!) so it upsamples 4x with the fft first and only
+# then interpolates. not sure 4x is the minimum that works, but the augmented spectrograms look ok
 def transform_waveforms(audio, speed=None, shift=None, eq=False, masks=False):
     # speed change (tempo + pitch) and time shift; optionally random EQ and masking
+    # vars:
+    #   fft_out = fft of the whole clip
+    #   pos = mel position of each fft bin (for the EQ curve and the band mask)
+    #   n_up = number of samples after upsampling (4x)
+    #   up = the clip at 64 kHz, made with the inverse fft (no blurring)
+    #   t = output sample numbers
+    #   mid = middle of the clip, the speed change stretches around it
+    #   read_pos = where in the upsampled clip each output sample is read
+    #   inside = False when read_pos falls outside the clip -> silence
+    #   i0 = the upsampled sample just before read_pos
+    #   frac = how far read_pos is between i0 and i0 + 1 (linear interpolation)
+    #   out = the sped-up / slowed-down clip
     batch_size, samples = audio.shape
     device = audio.device
     if speed is None:
@@ -380,34 +448,35 @@ def transform_waveforms(audio, speed=None, shift=None, eq=False, masks=False):
     speed, shift = per_clip(speed), per_clip(shift)
 
     # 1. FFT; in training, multiply by a random tilt/EQ curve and zero one random band
-    spectrum = torch.fft.rfft(audio, dim=1)
+    fft_out = torch.fft.rfft(audio, dim=1)
     if eq or masks:
-        position = mel_position(spectrum.shape[1], device)
+        pos = mel_position(fft_out.shape[1], device)
         if eq:
             # a gain g in log power is exp(g / 2) in amplitude
-            spectrum = spectrum * torch.exp(random_eq(batch_size, position) / 2)
+            fft_out = fft_out * torch.exp(random_eq(batch_size, pos) / 2)
         if masks:
-            spectrum = spectrum * frequency_mask(batch_size, position)
-    long_length = samples * UPSAMPLE
+            fft_out = fft_out * frequency_mask(batch_size, pos)
+    n_up = samples * UPSAMPLE
     # 2. inverse FFT at 4x the length: band-limited upsampling. Linear interpolation at 16 kHz
     # would muffle the high frequencies, which is exactly the mask cue
-    upsampled = torch.fft.irfft(spectrum, n=long_length, dim=1) * UPSAMPLE
+    up = torch.fft.irfft(fft_out, n=n_up, dim=1) * UPSAMPLE
+    # print(audio.shape, up.shape)
 
-    time = torch.arange(samples, device=device, dtype=torch.float32).view(1, -1)
-    center = (samples - 1) / 2
+    t = torch.arange(samples, device=device, dtype=torch.float32).view(1, -1)
+    mid = (samples - 1) / 2
     # 3. read the upsampled signal at new positions: speed > 1 is faster and higher (tempo and
     # pitch change together, like another speaker); positions outside the clip become silence
-    source = (center + (time - center - shift) * speed) * UPSAMPLE
-    valid = (source >= 0) & (source <= long_length - 1)
-    lower = source.floor().clamp(0, long_length - 2)
-    fraction = source - lower
-    lower = lower.long()
-    resampled = (upsampled.gather(1, lower) * (1 - fraction)
-                 + upsampled.gather(1, lower + 1) * fraction) * valid
+    read_pos = (mid + (t - mid - shift) * speed) * UPSAMPLE
+    inside = (read_pos >= 0) & (read_pos <= n_up - 1)
+    i0 = read_pos.floor().clamp(0, n_up - 2)
+    frac = read_pos - i0
+    i0 = i0.long()
+    out = (up.gather(1, i0) * (1 - frac)
+                 + up.gather(1, i0 + 1) * frac) * inside
 
     # 4. normalize the loudness again; in training, silence one random span
-    resampled = normalize_loudness(resampled)
-    return time_mask(resampled) if masks else resampled
+    out = normalize_loudness(out)
+    return time_mask(out) if masks else out
 
 
 def augment_batch(audio):
@@ -419,11 +488,15 @@ def augment_batch(audio):
 # ------------------------------------------------------------
 # plotting helpers
 # ------------------------------------------------------------
+# only used for the plots, the models never see this
 def log_spectrogram(audio):
     # log-power STFT for display only (linear frequency axis, 0-8 kHz)
-    window = torch.hann_window(512)
-    power = torch.stft(audio, 512, 160, window=window, return_complex=True).abs().pow(2)
-    return (10 * torch.log10(power.clamp_min(1e-10))).numpy()
+    # vars:
+    #   win = hann window, 512 samples = 32 ms
+    #   pow_spec = energy per bin and frame
+    win = torch.hann_window(512)
+    pow_spec = torch.stft(audio, 512, 160, window=win, return_complex=True).abs().pow(2)
+    return (10 * torch.log10(pow_spec.clamp_min(1e-10))).numpy()
 
 
 def plot_augmentation_examples(audio, labels, file_path):
@@ -566,6 +639,8 @@ def plot_histories(histories, series, title, file_path, marker_epoch=None, marke
 # training, evaluation, and inference
 # ------------------------------------------------------------
 # mixup: every clip is blended with a random partner from the batch
+# mixup: blend two clips AND their labels. weird that training on in-between fake clips helps,
+# but it's what finally stopped the overfitting
 def mixup(audio, labels):
     # blend every clip with a random partner from the batch; blend the labels the same way
     if MIXUP_ALPHA <= 0:
@@ -629,6 +704,8 @@ def predict_tta(model, audio):
     return np.mean([predict(model, audio, view) for view in TTA_VIEWS], axis=0)
 
 
+# AdaBN: no training, no labels. just let every batchnorm layer re-measure its mean/var on the
+# test clips. sounded too simple to do anything
 def adapt_batchnorm(model, audio):
     # AdaBN: copy of the model with BatchNorm statistics re-estimated on these clips
     adapted = copy.deepcopy(model)
@@ -659,7 +736,7 @@ def make_optimizer(model, epochs):
     # AdamW (no decay on biases, norms, sinc cutoffs); warmup, cosine to the SWA rate, constant
     decay, no_decay = [], []
     for name, parameter in model.named_parameters():
-        # no weight decay on biases, norms and the sinc cutoffs (it would pull every cutoff to 0 Hz)
+        # (decay on the sinc cutoffs would pull them all towards 0 Hz)
         (no_decay if parameter.ndim <= 1 or name.startswith("sinc.") else decay).append(parameter)
     optimizer = torch.optim.AdamW(
         [{"params": decay, "weight_decay": WEIGHT_DECAY},
@@ -729,6 +806,7 @@ def load_waveforms(directory, names):
 all_audio = torch.cat((load_waveforms(TRAIN_DIR, train_names),
                        load_waveforms(VALIDATION_DIR, validation_names)))
 test_audio = load_waveforms(TEST_DIR, test_names)
+# print(test_audio.shape)  # should be (clips, 16000)
 all_labels = torch.tensor(np.concatenate((train_labels, validation_labels)), dtype=torch.float32)
 print(f"labelled {tuple(all_audio.shape)}, test {tuple(test_audio.shape)}")
 

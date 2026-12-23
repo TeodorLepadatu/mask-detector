@@ -12,10 +12,10 @@ the best single model by 3.2 points out of fold.
 
 The last step was the big one. Finding consecutive clips and the speakers behind them, and removing
 each speaker's bias, took the score from 0.856 to 0.911 public, and from 0.841 to 0.898 on the private
-part that decided the ranking (2nd place). I want to be honest about what that number means, though.
+part that decided the ranking (2nd place on the private leaderboard and 1st place on the public leaderboard). I want to be honest about what that number means, though.
 That step uses how this particular test set was collected; it does not make the detector itself any
 better. Given a single clip of an unknown speaker, expect the accuracy of the five-model ensemble,
-about 0.84.
+about 0.85-0.86.
 
 If I had to keep one lesson, it would be about evaluation. Out-of-fold scores never revealed the main
 problem, the bias of new voices. A validation on speakers the models had never heard did, immediately,

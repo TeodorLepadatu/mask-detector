@@ -1,7 +1,3 @@
-# try 12: the four-member ensemble of submission 14 (A, B, C, D, 1/4 each), with each member's AdaBN
-# test probabilities instead of the plain TTA ones
-# run: python scripts/try12_adabn_ensemble_submission.py
-
 import csv
 from pathlib import Path
 
@@ -27,24 +23,28 @@ MEMBERS = {
                                         "test_swa_tta_adabn", "test_swa_tta"),
 }
 
+# every training script already saved its AdaBN test predictions, so this only
+# averages them, nothing gets retrained. (vars below: npz = one member's saved file,
+# adabn_probs / plain_probs = test probabilities with / without AdaBN)
 names = None
-adabn, plain = [], []
+adabn_probs, plain_probs = [], []
 for member, (file_name, adabn_key, plain_key) in MEMBERS.items():
-    saved = np.load(OUTPUT_DIR / file_name)
+    npz = np.load(OUTPUT_DIR / file_name)
     if names is None:
-        names = saved["names"]
-    assert np.array_equal(names, saved["names"]), f"{file_name}: test clips in another order"
-    adabn.append(saved[adabn_key])
-    plain.append(saved[plain_key])
-    changed = ((saved[adabn_key] >= 0.5) != (saved[plain_key] >= 0.5)).sum()
-    print(f"{member:34s} mask fraction {np.mean(saved[plain_key] >= 0.5):.3f} -> "
-          f"{np.mean(saved[adabn_key] >= 0.5):.3f} with AdaBN, {changed} labels changed")
+        names = npz["names"]
+    assert np.array_equal(names, npz["names"]), f"{file_name}: test clips in another order"
+    adabn_probs.append(npz[adabn_key])
+    plain_probs.append(npz[plain_key])
+    n_changed = ((npz[adabn_key] >= 0.5) != (npz[plain_key] >= 0.5)).sum()
+    print(f"{member:34s} mask fraction {np.mean(npz[plain_key] >= 0.5):.3f} -> "
+          f"{np.mean(npz[adabn_key] >= 0.5):.3f} with AdaBN, {n_changed} labels changed")
 
-labels = (np.mean(adabn, axis=0) >= 0.5).astype(int)          # equal weights, threshold 0.5
-plain_labels = (np.mean(plain, axis=0) >= 0.5).astype(int)
-print(f"ensemble: {np.sum(labels != plain_labels)} labels differ from submission 14 "
-      f"({np.sum((plain_labels == 1) & (labels == 0))} mask -> no mask, "
-      f"{np.sum((plain_labels == 0) & (labels == 1))} no mask -> mask)")
+labels = (np.mean(adabn_probs, axis=0) >= 0.5).astype(int)          # equal weights, threshold 0.5
+# print(np.mean(adabn_probs, axis=0)[:10])
+labels_14 = (np.mean(plain_probs, axis=0) >= 0.5).astype(int)
+print(f"ensemble: {np.sum(labels != labels_14)} labels differ from submission 14 "
+      f"({np.sum((labels_14 == 1) & (labels == 0))} mask -> no mask, "
+      f"{np.sum((labels_14 == 0) & (labels == 1))} no mask -> mask)")
 
 with SUBMISSION_FILE.open("w", newline="", encoding="utf-8") as file:
     writer = csv.writer(file)

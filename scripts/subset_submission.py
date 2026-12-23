@@ -1,9 +1,3 @@
-# writes a submission from a subset of the ensemble members, for checking what each member
-# contributes (e.g. the pseudo-labelled SincNets on their own)
-# run: python scripts/subset_submission.py D            ->  submission_D_newest.csv
-# run: python scripts/subset_submission.py C D          ->  submission_CD_newest.csv
-# run: python scripts/subset_submission.py C D --original
-
 import argparse
 import csv
 from pathlib import Path
@@ -52,31 +46,33 @@ parser.add_argument("--original", action="store_true", help="use the original me
 arguments = parser.parse_args()
 letters = sorted(set(arguments.members))
 
-parts = {letter: load(letter, newest=not arguments.original) for letter in letters}
-first = next(iter(parts.values()))[3]
-names, labels = list(first["names"]), first["labels"]
-for letter, (_, _, _, saved) in parts.items():
+# diagnostic only: average just some of the members (e.g. only the two SincNets)
+# loaded = the chosen members, pred = labels of their average
+loaded = {letter: load(letter, newest=not arguments.original) for letter in letters}
+first_npz = next(iter(loaded.values()))[3]
+names, labels = list(first_npz["names"]), first_npz["labels"]
+for letter, (_, _, _, saved) in loaded.items():
     assert list(saved["names"]) == names and np.array_equal(saved["labels"], labels), letter
 
-out_of_fold = np.mean([oof for _, oof, _, _ in parts.values()], axis=0)
-test = np.mean([tst for _, _, tst, _ in parts.values()], axis=0)
-predicted = (test >= 0.5).astype(int)
-for letter, (version, oof, tst, _) in parts.items():
+out_of_fold = np.mean([oof for _, oof, _, _ in loaded.values()], axis=0)
+test = np.mean([tst for _, _, tst, _ in loaded.values()], axis=0)
+pred = (test >= 0.5).astype(int)
+for letter, (version, oof, tst, _) in loaded.items():
     print(f"{letter}. {MEMBERS[letter][0]:<30} {version:<16} OOF accuracy "
           f"{np.mean((oof >= 0.5) == labels):.4f}, test masked {np.mean(tst >= 0.5):.3f}")
 print(f"ensemble of {'+'.join(letters)}: OOF accuracy {np.mean((out_of_fold >= 0.5) == labels):.4f}, "
-      f"test masked {predicted.mean():.3f} (labelled data: {labels.mean():.3f})")
+      f"test masked {pred.mean():.3f} (labelled data: {labels.mean():.3f})")
 
 suffix = "original" if arguments.original else "newest"
 path = ROOT_DIR / "submissions" / f"submission_{''.join(letters)}_{suffix}.csv"
 with path.open("w", newline="", encoding="utf-8") as file:
     writer = csv.writer(file)
     writer.writerow(("name", "label"))
-    writer.writerows(zip(names, predicted))
+    writer.writerows(zip(names, pred))
 print(f"saved {path.name}")
 for other, description in COMPARE.items():
     if (ROOT_DIR / "submissions" / other).exists():
         with (ROOT_DIR / "submissions" / other).open(encoding="utf-8") as file:
-            labels_other = {row["name"]: int(row["label"]) for row in csv.DictReader(file)}
-        differing = sum(int(labels_other[n]) != p for n, p in zip(names, predicted))
-        print(f"  differs from {other} ({description}) on {differing} labels")
+            other_labels = {row["name"]: int(row["label"]) for row in csv.DictReader(file)}
+        n_diff = sum(int(other_labels[n]) != p for n, p in zip(names, pred))
+        print(f"  differs from {other} ({description}) on {n_diff} labels")

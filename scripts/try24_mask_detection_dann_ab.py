@@ -1,7 +1,3 @@
-# try 24: DANN fine-tuning of the two spectrogram members, B (try 9) and then A (try 8), as tries 22
-# and 23 did for D and C, in one run
-# run: python scripts/try24_mask_detection_dann_ab.py
-
 import matplotlib
 
 matplotlib.use("Agg")     # figures are saved to files, never shown in a window
@@ -20,9 +16,7 @@ from torch.utils.data import DataLoader, TensorDataset
 
 
 
-# ------------------------------------------------------------
-# paths and settings
-# ------------------------------------------------------------
+# ---------- paths and settings ----------
 MEMBERS_TO_RUN = ["B", "A"]  # in this order; ["A"] alone continues after an interrupted run
 
 # the repository root is the first folder (here or above) that holds train.txt
@@ -71,11 +65,11 @@ BLUE, ORANGE, GRAY, GREEN = "#257de0", "#f47230", "#9a9a9a", "#2a9d5c"
 
 
 
-# ------------------------------------------------------------
-# load the members' training definitions
-# ------------------------------------------------------------
+# ---------- load the members' training definitions ----------
 # to use exactly the same models, features and test-time augmentation as when a member was trained,
 # the definitions of its training script
+# runs the top part of another try's script so I get exactly the same model classes, augmentation and
+# TTA. a bit hacky, but copying all that code again would be worse
 def load_definitions(script_name):
     # run a training script's definition parts (everything above its end-of-definitions marker) in a
     # namespace
@@ -102,9 +96,7 @@ print(f"device {DEVICE}")
 # labelled clips (train.txt, then validation.txt), then the 3000 test clips
 
 
-# ------------------------------------------------------------
-# spectrograms and folds (shared by both members)
-# ------------------------------------------------------------
+# ---------- spectrograms and folds (shared by both members) ----------
 start = time.time()
 shared = definitions["B"]
 train_names, train_labels = shared["read_manifest"](shared["TRAIN_LABELS"], has_labels=True)
@@ -130,10 +122,11 @@ print(f"labelled {tuple(all_features.shape)}, test {tuple(test_features.shape)} 
 
 
 
-# ------------------------------------------------------------
-# DANN building blocks and the domain-gap probe
-# ------------------------------------------------------------
-# domain-adversarial training (DANN, Ganin & Lempitsky 2015)
+# ---------- DANN building blocks and the domain-gap probe ----------
+# domain-adversarial training (DANN)
+# the whole DANN trick: forward = identity, backward = gradient * -lambda.
+# so the feature extractor gets pushed to make the domain head WRONG. took me a while before
+# this made sense
 class GradientReversal(torch.autograd.Function):
     @staticmethod
     def forward(context, inputs, strength):
@@ -147,6 +140,7 @@ class GradientReversal(torch.autograd.Function):
 
 
 # a small network from the embedding to one logit: P(test clip)
+# small classifier: is this a labelled clip or a test clip? only used while training
 class DomainHead(nn.Module):
     def __init__(self, inputs=128, hidden=256):
         super().__init__()
@@ -159,14 +153,17 @@ class DomainHead(nn.Module):
 
 # the embedding the domain head reads: for B, the 128 numbers after the attention pooling;
 # for A, the 128 numbers of the CNN's hidden layer (both right before the last dropout + linear)
+# same as the model's forward pass but it stops before the head; the domain head needs this vector
 def embed(model, inputs):
     # A member's forward pass up to the embedding: (batch, 128)
+    # vars:
+    #   emb = the pooled embedding, the vector right before the classifier head
     if type(model).__name__ == "MaskTransformer":
         features = model.frontend(inputs)                          # (batch, C, bands, steps)
         tokens = features.flatten(1, 2).transpose(1, 2)
         tokens = model.encoder(model.project(tokens) + model.position)
-        pooled, _ = model.pool(tokens)
-        return pooled
+        emb, _ = model.pool(tokens)
+        return emb
     return model.classifier[:3](model.features(inputs))            # MaskCNN: flatten, linear, activation
 
 
@@ -178,53 +175,77 @@ def classify(model, embedding):
 
 
 def embeddings(model, features, mean, std):
+    # vars:
+    #   chunks = embeddings of every batch, glued together at the end
     model.eval()
-    values = []
+    chunks = []
     with torch.no_grad():
         for (batch,) in DataLoader(TensorDataset(features), batch_size=BATCH_SIZE, shuffle=False):
-            values.append(embed(model, (batch.to(DEVICE) - mean) / std).cpu())
-    return torch.cat(values)
+            chunks.append(embed(model, (batch.to(DEVICE) - mean) / std).cpu())
+    return torch.cat(chunks)
 
 
+# starts at 0 because the domain head is
+# random at the beginning and its gradient is just noise
 def lambda_at(progress, lambda_max):
     # DANN schedule: 0 at the start, lambda_max at the end, steepest early
     return lambda_max * (2.0 / (1.0 + np.exp(-LAMBDA_GAMMA * progress)) - 1.0)
 
 
+# AUC = chance that a random positive gets a higher score than a random negative.
+# computed from ranks (mann-whitney), so no sklearn needed here
 def auc(scores, positive):
     # area under the ROC curve (Mann-Whitney), positive = boolean array
-    ranks = np.argsort(np.argsort(scores)) + 1
-    n_positive, n_negative = positive.sum(), (~positive).sum()
+    # vars:
+    #   rk = rank of every score, 1 = lowest
+    #   n_pos = number of positives
+    #   n_neg = number of negatives
+    rk = np.argsort(np.argsort(scores)) + 1
+    n_pos, n_neg = positive.sum(), (~positive).sum()
     # Mann-Whitney U / (n+ n-)
-    return float((ranks[positive].sum() - n_positive * (n_positive + 1) / 2) / (n_positive * n_negative))
+    return float((rk[positive].sum() - n_pos * (n_pos + 1) / 2) / (n_pos * n_neg))
 
 
-# the domain gap: a fresh logistic regression on the frozen embeddings, fitted on half of the
-# held-out training clips and half of the test clips, scored (AUC) on the other halves
+# did DANN work? train a fresh logistic regression to tell labelled from test clips on the embeddings.
+# 0.5 = can't tell them apart (good), 1.0 = totally different. the domain head itself is a bad judge,
+# it's trained against the network
 def domain_gap(model, source_features, target_features, mean, std):
     # AUC of a fresh logistic regression telling source from target embeddings (held-out halves)
-    source = embeddings(model, source_features, mean, std)
-    target = embeddings(model, target_features, mean, std)
-    generator = torch.Generator()
-    source, target = source[torch.randperm(len(source), generator=generator)], \
-        target[torch.randperm(len(target), generator=generator)]
-    half_s, half_t = len(source) // 2, len(target) // 2
-    fit_x = torch.cat((source[:half_s], target[:half_t]))
-    fit_y = torch.cat((torch.zeros(half_s), torch.ones(half_t)))
-    score_x = torch.cat((source[half_s:], target[half_t:]))
-    score_y = np.concatenate((np.zeros(len(source) - half_s), np.ones(len(target) - half_t))).astype(bool)
-    center, scale = fit_x.mean(0), fit_x.std(0).clamp_min(1e-5)
-    fit_x, score_x = (fit_x - center) / scale, (score_x - center) / scale
-    probe = nn.Linear(fit_x.shape[1], 1)
-    optimizer = torch.optim.Adam(probe.parameters(), lr=1e-2, weight_decay=1e-3)
+    # vars:
+    #   src_emb = embeddings of held-out labelled clips
+    #   tgt_emb = embeddings of test clips
+    #   gen = random generator for the shuffles
+    #   hs = half of the labelled ones
+    #   ht = half of the test ones
+    #   x_fit = embeddings the probe is trained on
+    #   y_fit = target: 0 for a labelled clip, 1 for a test clip
+    #   x_eval = the other halves, only used to score the probe
+    #   y_eval = true set of each x_eval row
+    #   opt = adam for the probe
+    #   loss_fn = weighted BCE so both sets count the same
+    src_emb = embeddings(model, source_features, mean, std)
+    tgt_emb = embeddings(model, target_features, mean, std)
+    gen = torch.Generator()
+    src_emb, tgt_emb = src_emb[torch.randperm(len(src_emb), generator=gen)], \
+        tgt_emb[torch.randperm(len(tgt_emb), generator=gen)]
+    hs, ht = len(src_emb) // 2, len(tgt_emb) // 2
+    x_fit = torch.cat((src_emb[:hs], tgt_emb[:ht]))
+    # print(x_fit.shape)
+    y_fit = torch.cat((torch.zeros(hs), torch.ones(ht)))
+    x_eval = torch.cat((src_emb[hs:], tgt_emb[ht:]))
+    y_eval = np.concatenate((np.zeros(len(src_emb) - hs), np.ones(len(tgt_emb) - ht))).astype(bool)
+    center, scale = x_fit.mean(0), x_fit.std(0).clamp_min(1e-5)
+    x_fit, x_eval = (x_fit - center) / scale, (x_eval - center) / scale
+    probe = nn.Linear(x_fit.shape[1], 1)
+    opt = torch.optim.Adam(probe.parameters(), lr=1e-2, weight_decay=1e-3)
     # both sets count equally
-    loss_function = nn.BCEWithLogitsLoss(pos_weight=torch.tensor(half_s / half_t))
+    loss_fn = nn.BCEWithLogitsLoss(pos_weight=torch.tensor(hs / ht))
     for _ in range(PROBE_STEPS):
-        optimizer.zero_grad()
-        loss_function(probe(fit_x).squeeze(1), fit_y).backward()
-        optimizer.step()
+        opt.zero_grad()
+        loss_fn(probe(x_fit).squeeze(1), y_fit).backward()
+        opt.step()
     with torch.no_grad():
-        return auc(probe(score_x).squeeze(1).numpy(), score_y)
+        return auc(probe(x_eval).squeeze(1).numpy(), y_eval)
 
 
 def accuracy(probabilities, truth):
@@ -272,32 +293,53 @@ print("embed + classify == forward: ok for A and B")
 # augmentation on DOMAIN_BATCH training clips of this fold + DOMAIN_BATCH test clips (domain loss)
 
 
-# ------------------------------------------------------------
-# DANN fine-tuning of one fold model
-# ------------------------------------------------------------
+# ---------- DANN fine-tuning of one fold model ----------
 def make_finetune_optimizers(letter, model, domain_head):
+    # vars:
+    #   with_wd = weight matrices, they get weight decay
+    #   no_wd = biases, norms, sinc cutoffs: no weight decay
+    #   p = one parameter tensor
+    #   opt_model = AdamW for the network
+    #   opt_head = Adam for the domain head (it's new, so higher lr)
     m = definitions[letter]
-    decay, no_decay = [], []
-    for name, parameter in model.named_parameters():   # as tries 8, 9: no decay on biases, norms, position
+    with_wd, no_wd = [], []
+    for name, p in model.named_parameters():   # as tries 8, 9: no decay on biases, norms, position
         # biases, norm weights and the position embedding are not decayed
-        (no_decay if parameter.ndim <= 1 or name == "position" else decay).append(parameter)
-    model_optimizer = torch.optim.AdamW([{"params": decay, "weight_decay": m["WEIGHT_DECAY"]},
-                                         {"params": no_decay, "weight_decay": 0.0}],
+        (no_wd if p.ndim <= 1 or name == "position" else with_wd).append(p)
+    opt_model = torch.optim.AdamW([{"params": with_wd, "weight_decay": m["WEIGHT_DECAY"]},
+                                         {"params": no_wd, "weight_decay": 0.0}],
                                         lr=m["SWA_LEARNING_RATE"])
-    head_optimizer = torch.optim.Adam(domain_head.parameters(), lr=DOMAIN_HEAD_LR)
-    return model_optimizer, head_optimizer
+    opt_head = torch.optim.Adam(domain_head.parameters(), lr=DOMAIN_HEAD_LR)
+    return opt_model, opt_head
 
 
+# one fold: start from the trained model and fine-tune with mask loss + reversed domain loss,
+# then average the last epochs (swa again)
 def finetune_fold(letter, fold_number, fold_indices):
+    # vars:
+    #   gen = random generator for the domain batches
+    #   train_idx = labelled clips NOT in this fold
+    #   train_labels = their labels (the pseudo ones are the ensemble's guesses)
+    #   loss_fn = class-weighted BCE
+    #   train_loader = batches for the mask loss
+    #   val_loader = the held-out fold, only for checking
+    #   dom_y = 0 for labelled clips, 1 for test clips
+    #   n_steps = steps of the whole fine-tuning, for the lambda schedule
+    #   lam = current lambda of the gradient reversal
+    #   src = random labelled clips for the domain loss
+    #   tgt = random test clips for the domain loss
+    #   dom_out = labelled / test logits, after the reversal
+    #   hist = numbers for the plots
+    #   running = running sums for one epoch
     m = definitions[letter]
-    generator = torch.Generator()
-    training_indices = np.setdiff1d(np.arange(len(labels)), fold_indices)
-    training_features = all_features[training_indices]                # also domain 0: labelled recordings
-    training_labels = all_labels[training_indices]
-    loss_function = m["make_loss_function"](training_labels)
-    training_loader = DataLoader(TensorDataset(training_features, training_labels),
+    gen = torch.Generator()
+    train_idx = np.setdiff1d(np.arange(len(labels)), fold_indices)
+    training_features = all_features[train_idx]                # also domain 0: labelled recordings
+    train_labels = all_labels[train_idx]
+    loss_fn = m["make_loss_function"](train_labels)
+    train_loader = DataLoader(TensorDataset(training_features, train_labels),
                                  batch_size=BATCH_SIZE, shuffle=True, drop_last=True)
-    fold_loader = DataLoader(TensorDataset(all_features[fold_indices], all_labels[fold_indices]),
+    val_loader = DataLoader(TensorDataset(all_features[fold_indices], all_labels[fold_indices]),
                              batch_size=BATCH_SIZE, shuffle=False)
 
     model, mean, std = load_base(letter, fold_number, fold_indices)
@@ -306,33 +348,33 @@ def finetune_fold(letter, fold_number, fold_indices):
     # a good region
     swa_model = AveragedModel(model)  # keeps the running average of the weights
     model_optimizer, head_optimizer = make_finetune_optimizers(letter, model, domain_head)
-    domain_targets = torch.cat((torch.zeros(DOMAIN_BATCH), torch.ones(DOMAIN_BATCH))).to(DEVICE)
-    total_steps, step = FINETUNE_EPOCHS * len(training_loader), 0
-    history = {key: [] for key in ("lambda", "mask_loss", "domain_loss", "domain_accuracy",
+    dom_y = torch.cat((torch.zeros(DOMAIN_BATCH), torch.ones(DOMAIN_BATCH))).to(DEVICE)
+    n_steps, step = FINETUNE_EPOCHS * len(train_loader), 0
+    hist = {key: [] for key in ("lambda", "mask_loss", "domain_loss", "domain_accuracy",
                                    "held_out_accuracy")}
 
     for epoch in range(1, FINETUNE_EPOCHS + 1):
         model.train()
         domain_head.train()
-        sums = {"mask_loss": 0.0, "domain_loss": 0.0, "domain_correct": 0, "domain_total": 0}
-        for spectrograms, targets in training_loader:
-            strength = lambda_at(step / total_steps, LAMBDA_MAX[letter])
+        running = {"mask_loss": 0.0, "domain_loss": 0.0, "domain_correct": 0, "domain_total": 0}
+        for spectrograms, targets in train_loader:
+            lam = lambda_at(step / n_steps, LAMBDA_MAX[letter])
             raw, targets = m["mixup"](spectrograms.to(DEVICE), targets.to(DEVICE))   # as tries 8, 9: mix first
             inputs = m["augment_batch"](raw, mean, std)
-            source = training_features[torch.randint(len(training_features), (DOMAIN_BATCH,), generator=generator)]
-            target = test_features[torch.randint(len(test_features), (DOMAIN_BATCH,), generator=generator)]
-            domain_inputs = m["augment_batch"](torch.cat((source, target)).to(DEVICE), mean, std)
+            src = training_features[torch.randint(len(training_features), (DOMAIN_BATCH,), generator=gen)]
+            tgt = test_features[torch.randint(len(test_features), (DOMAIN_BATCH,), generator=gen)]
+            domain_inputs = m["augment_batch"](torch.cat((src, tgt)).to(DEVICE), mean, std)
 
             # two forward/backward passes, one optimiser step: the same gradients as one pass over
             # all 96 clips, but a 96-spectrogram pass needs 3.9 GB and runs 8x slower on the 4 GB GPU
             model_optimizer.zero_grad(set_to_none=True)
             head_optimizer.zero_grad(set_to_none=True)
-            mask_loss = loss_function(classify(model, embed(model, inputs)), targets)
+            mask_loss = loss_fn(classify(model, embed(model, inputs)), targets)
             # two passes per step (labelled batch, then domain batch) whose gradients add up before one
             # optimizer step: the same gradients as one pass over all clips, with less GPU memory
             mask_loss.backward()
-            domain_logits = domain_head(GradientReversal.apply(embed(model, domain_inputs), strength))
-            domain_loss = F.binary_cross_entropy_with_logits(domain_logits, domain_targets)
+            dom_out = domain_head(GradientReversal.apply(embed(model, domain_inputs), lam))
+            domain_loss = F.binary_cross_entropy_with_logits(dom_out, dom_y)
             domain_loss.backward()
             if m["GRAD_CLIP"]:
                 nn.utils.clip_grad_norm_(model.parameters(), m["GRAD_CLIP"])
@@ -340,21 +382,21 @@ def finetune_fold(letter, fold_number, fold_indices):
             head_optimizer.step()
 
             step += 1
-            sums["mask_loss"] += mask_loss.item()
-            sums["domain_loss"] += domain_loss.item()
-            sums["domain_correct"] += ((domain_logits >= 0) == domain_targets.bool()).sum().item()
-            sums["domain_total"] += len(domain_targets)
+            running["mask_loss"] += mask_loss.item()
+            running["domain_loss"] += domain_loss.item()
+            running["domain_correct"] += ((dom_out >= 0) == dom_y.bool()).sum().item()
+            running["domain_total"] += len(dom_y)
         if epoch > FINETUNE_SWA_START:
             swa_model.update_parameters(model)  # add this epoch's weights to the average
 
-        _, held_out_accuracy, _ = m["evaluate"](model, fold_loader, loss_function, mean, std)
-        history["lambda"].append(strength)
-        history["mask_loss"].append(sums["mask_loss"] / len(training_loader))
-        history["domain_loss"].append(sums["domain_loss"] / len(training_loader))
-        history["domain_accuracy"].append(sums["domain_correct"] / sums["domain_total"])
-        history["held_out_accuracy"].append(held_out_accuracy)
-        print(f"  {letter} epoch {epoch:02} | lambda {strength:.2f} | mask loss {history['mask_loss'][-1]:.4f} | "
-              f"domain loss {history['domain_loss'][-1]:.3f}, head right {history['domain_accuracy'][-1]:.1%} | "
+        _, held_out_accuracy, _ = m["evaluate"](model, val_loader, loss_fn, mean, std)
+        hist["lambda"].append(lam)
+        hist["mask_loss"].append(running["mask_loss"] / len(train_loader))
+        hist["domain_loss"].append(running["domain_loss"] / len(train_loader))
+        hist["domain_accuracy"].append(running["domain_correct"] / running["domain_total"])
+        hist["held_out_accuracy"].append(held_out_accuracy)
+        print(f"  {letter} epoch {epoch:02} | lambda {lam:.2f} | mask loss {hist['mask_loss'][-1]:.4f} | "
+              f"domain loss {hist['domain_loss'][-1]:.3f}, head right {hist['domain_accuracy'][-1]:.1%} | "
               f"held-out acc {held_out_accuracy:.4f} | {time.time() - start:.0f} s"
               + ("  [averaging]" if epoch > FINETUNE_SWA_START else ""))
 
@@ -363,16 +405,14 @@ def finetune_fold(letter, fold_number, fold_indices):
                          batch_size=BATCH_SIZE, shuffle=False), swa_model, device=DEVICE)
     averaged = swa_model.module
     averaged.eval()
-    return averaged, domain_head, history, mean, std
+    return averaged, domain_head, hist, mean, std
 
 
 # run_member: per fold, the domain gap of the original model, the fine-tuning, the gap after, and
 # the held-out (TTA) and test (TTA, TTA + AdaBN) predictions
 
 
-# ------------------------------------------------------------
-# fine-tune all folds of one member; report it
-# ------------------------------------------------------------
+# ---------- fine-tune all folds of one member; report it ----------
 def run_member(letter):
     prefix = SPECTROGRAM_MEMBERS[letter][2]
     original_oof, _ = load_original(letter)
@@ -473,9 +513,7 @@ def report_member(letter, result):
 # if it exists), and this member's DANN version
 
 
-# ------------------------------------------------------------
-# full ensemble, newest versions; one submission
-# ------------------------------------------------------------
+# ---------- full ensemble, newest versions; one submission ----------
 def load_newest(letter):
     # (version, out-of-fold, AdaBN test) of a member: its DANN version if saved, else the original
     _, file, oof_key, test_key, dann_file = ENSEMBLE[letter]
@@ -535,9 +573,7 @@ def write_submission(letter, result):
 # submission22.csv (after B) exists even if the run stops during A
 
 
-# ------------------------------------------------------------
-# B -> submission22.csv, then A -> submission23.csv
-# ------------------------------------------------------------
+# ---------- B -> submission22.csv, then A -> submission23.csv ----------
 results = {}
 start = time.time()
 for letter in MEMBERS_TO_RUN:

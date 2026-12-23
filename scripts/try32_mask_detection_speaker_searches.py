@@ -1,7 +1,3 @@
-# try 32: submission 32 sorted the test clips by speaker once, with a random search; on labelled
-# speakers the models never heard, one search scored up to 2 points better or worse than another
-# run: python scripts/try32_mask_detection_speaker_searches.py
-
 import matplotlib
 
 matplotlib.use("Agg")     # figures are saved to files, never shown in a window
@@ -29,6 +25,8 @@ OUTPUT_DIR = ROOT_DIR / "mask_model_output"
 TRY31_SCRIPT = ROOT_DIR / "scripts" / "try31_mask_detection_clip_links.py"
 
 
+# reuse try 31's code instead of copy-pasting it: only its imports, settings and the functions I
+# need get executed here
 def load_try31(functions):
     # run try 31's imports, its settings (upper-case names with plain values, such as VOTERS = 15 or
     # MEMBERS) and the named functions, so that both tries use the very same code

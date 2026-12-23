@@ -1,7 +1,3 @@
-# try 30: member F again (try 29's Fisher vectors), classified by a small neural network instead of
-# an SVM, trained with pseudo-labels and DANN together (an SVM can't be trained with DANN)
-# run: python scripts/try30_mask_detection_fisher_network.py
-
 import matplotlib
 
 matplotlib.use("Agg")     # figures are saved to files, never shown in a window
@@ -74,6 +70,7 @@ EPOCHS = 40
 BATCH_SIZE = 64
 LEARNING_RATE = 1e-3         # peak of a one-cycle schedule (up, then down to almost 0)
 WEIGHT_DECAY = 0.1
+# never tuned this one, 0.2-0.4 seems to be what people use
 MIXUP_ALPHA = 0.4
 DOMAIN_BATCH = 32            # labelled clips and test clips per step, each
 LAMBDA_MAX = 0.5             # strength of the gradient reversal at the end of its ramp (as tries 22-27)
@@ -91,6 +88,8 @@ BLUE, ORANGE, GRAY = "#257de0", "#f47230", "#9a9a9a"
 # ------------------------------------------------------------
 # to use exactly the same models, features and test-time augmentation as when a member was trained,
 # the definitions of its training script
+# runs the top part of another try's script so I get exactly the same model classes, augmentation and
+# TTA. a bit hacky, but copying all that code again would be worse
 def load_definitions(script_name):
     # run a training script's definition parts (everything above its end-of-definitions marker) in a
     # namespace
@@ -145,27 +144,46 @@ print(f"{LABELLED} labelled and {len(test_names)} test clips; submission 24 repr
 # ------------------------------------------------------------
 # 48 numbers per frame, for every clip
 # ------------------------------------------------------------
+# same triangles as the mel filterbank but equally spaced in Hz, so 3-8 kHz keeps its detail
+# (on the mel scale the high bands are very wide)
 def linear_filterbank():
-    frequencies = np.fft.rfftfreq(WINDOW, 1 / SAMPLE_RATE)
-    edges = np.linspace(0, SAMPLE_RATE / 2, BANDS + 2)
-    width = edges[1] - edges[0]
-    return np.clip(1 - np.abs(frequencies[None] - edges[1:-1, None]) / width, 0, None).astype(np.float32)
+    # vars:
+    #   freqs = Hz of every rfft bin
+    #   centers = triangle centres, equally spaced in Hz (first and last are dropped)
+    #   bw = distance between two centres = half a triangle
+    freqs = np.fft.rfftfreq(WINDOW, 1 / SAMPLE_RATE)
+    centers = np.linspace(0, SAMPLE_RATE / 2, BANDS + 2)
+    bw = centers[1] - centers[0]
+    return np.clip(1 - np.abs(freqs[None] - centers[1:-1, None]) / bw, 0, None).astype(np.float32)
 
 
+# basically MFCCs but on linear bands: log band energies -> dct -> keep 24 numbers.
+# deltas = how the 24 numbers change, regression over +-2 frames (formula copied from the usual
+# MFCC delta definition)
 def clip_frames(audio, filters, window):
     # (frames, 48) features and (frames, 40) band levels of a clip's non-silent frames
-    pieces = np.lib.stride_tricks.sliding_window_view(audio, WINDOW)[::HOP] * window
-    power = np.abs(np.fft.rfft(pieces, axis=1)) ** 2
-    level = 10 * np.log10(power.sum(axis=1) + 1e-8)
-    loud = level > level.max() - QUIET_LIMIT  # silent frames are left out
-    bands = np.log(power @ filters.T + 1e-8)
-    bands = bands - bands[loud].mean()
+    # vars:
+    #   frms = the clip cut into overlapping frames, already windowed
+    #   pow_spec = energy per frequency bin and frame
+    #   frame_db = loudness of every frame in dB
+    #   not_quiet = frames within QUIET_LIMIT dB of the loudest one
+    #   logb = log energy in each of the 40 linear bands
+    #   ceps = cepstrum = dct of logb, the first 24 coefficients (like MFCCs)
+    #   ceps_pad = ceps with 2 frames repeated at each end, for the deltas
+    #   deltas = how fast every coefficient changes (slope over +-2 frames)
+    frms = np.lib.stride_tricks.sliding_window_view(audio, WINDOW)[::HOP] * window
+    pow_spec = np.abs(np.fft.rfft(frms, axis=1)) ** 2
+    frame_db = 10 * np.log10(pow_spec.sum(axis=1) + 1e-8)
+    not_quiet = frame_db > frame_db.max() - QUIET_LIMIT  # silent frames are left out
+    # print(not_quiet.sum(), 'of', len(not_quiet), 'frames kept')
+    logb = np.log(pow_spec @ filters.T + 1e-8)
+    logb = logb - logb[not_quiet].mean()
     # cosine transform: the spectrum's shape in 24 numbers
-    shape = dct(bands, norm="ortho", axis=1)[:, :COEFFICIENTS]
-    padded = np.pad(shape, ((2, 2), (0, 0)), "edge")
+    ceps = dct(logb, norm="ortho", axis=1)[:, :COEFFICIENTS]
+    ceps_pad = np.pad(ceps, ((2, 2), (0, 0)), "edge")
     # regression slope over +-2 frames (delta features)
-    change = (2 * (padded[4:] - padded[:-4]) + (padded[3:-1] - padded[1:-3])) / 10
-    return np.hstack((shape, change))[loud].astype(np.float32), bands[loud].astype(np.float32)
+    deltas = (2 * (ceps_pad[4:] - ceps_pad[:-4]) + (ceps_pad[3:-1] - ceps_pad[1:-3])) / 10
+    return np.hstack((ceps, deltas))[not_quiet].astype(np.float32), logb[not_quiet].astype(np.float32)
 
 
 filters, window = linear_filterbank(), np.hanning(WINDOW).astype(np.float32)
@@ -193,20 +211,36 @@ def learn_dictionary():
     return mixture, center, scale
 
 
+# for every 'typical sound' (gaussian) of the dictionary: how far are this clip's frames from it,
+# and are they more/less spread out. I didn't fully derive the sqrt(weight)
+# normalisations myself
 def fisher_vector(clip, mixture, center, scale):
-    x = (clip - center) / scale
-    membership = mixture.predict_proba(x)                              # (frames, groups)
-    count = membership.sum(axis=0)[:, None]
-    total, squares = membership.T @ x, membership.T @ (x * x)
-    weight, mean, variance = mixture.weights_[:, None], mixture.means_, mixture.covariances_
+    # vars:
+    #   z = the clip's frames, standardised
+    #   resp = soft assignment of every frame to every gaussian (rows sum to 1)
+    #   n_k = how many frames each gaussian gets (soft count)
+    #   sum_x = sum of the frames assigned to each gaussian
+    #   sum_x2 = same but squared, needed for the spread
+    #   w = mixture weights of the gaussians
+    #   mu = means of the gaussians
+    #   var = variances (diagonal)
+    #   u = first half of the FV: frames' shift from each mean
+    #   v = second half: more or less spread than the gaussian
+    #   fv = the fisher vector (6144 numbers)
+    z = (clip - center) / scale
+    resp = mixture.predict_proba(z)                              # (frames, groups)
+    n_k = resp.sum(axis=0)[:, None]
+    sum_x, sum_x2 = resp.T @ z, resp.T @ (z * z)
+    w, mu, var = mixture.weights_[:, None], mixture.means_, mixture.covariances_
     # u_k: the frames' shift from the group's mean
-    shift = (total - count * mean) / np.sqrt(variance) / (len(x) * np.sqrt(weight))
+    u = (sum_x - n_k * mu) / np.sqrt(var) / (len(z) * np.sqrt(w))
     # v_k: are the frames more or less spread out than the group usually is?
-    spread = ((squares - 2 * total * mean + count * mean**2) / variance - count) / (len(x) * np.sqrt(2 * weight))
-    vector = np.concatenate((shift.ravel(), spread.ravel()))
+    v = ((sum_x2 - 2 * sum_x * mu + n_k * mu**2) / var - n_k) / (len(z) * np.sqrt(2 * w))
+    fv = np.concatenate((u.ravel(), v.ravel()))
+    # print(fv.shape, np.abs(fv).max())
     # signed square root, so a few large values don't dominate
-    vector = np.sign(vector) * np.sqrt(np.abs(vector))
-    return (vector / np.linalg.norm(vector)).astype(np.float32)
+    fv = np.sign(fv) * np.sqrt(np.abs(fv))
+    return (fv / np.linalg.norm(fv)).astype(np.float32)
 
 
 vector_sets = []
@@ -246,7 +280,10 @@ print(f"pseudo-labelled clips: {count} mask + {count} no mask = {len(pseudo_indi
 # ------------------------------------------------------------
 # network, domain head, training
 # ------------------------------------------------------------
-# domain-adversarial training (DANN, Ganin & Lempitsky 2015)
+# domain-adversarial training (DANN)
+# the whole DANN trick: forward = identity, backward = gradient * -lambda.
+# so the feature extractor gets pushed to make the domain head WRONG. took me a while before
+# this made sense
 class GradientReversal(torch.autograd.Function):
     @staticmethod
     def forward(context, inputs, strength):
@@ -259,6 +296,7 @@ class GradientReversal(torch.autograd.Function):
         return -context.strength * gradient, None
 
 
+# just an MLP. a CNN makes no sense here: the order of the 64 'sounds' in the fisher vector is arbitrary
 def make_network(inputs):
     # (hidden layers, mask head, domain head)
     body = nn.Sequential(nn.Dropout(INPUT_DROPOUT), nn.Linear(inputs, HIDDEN), nn.BatchNorm1d(HIDDEN), nn.ReLU(),
@@ -276,53 +314,75 @@ targets_by_row = targets_by_row.to(DEVICE)
 domain_targets = torch.cat((torch.zeros(DOMAIN_BATCH), torch.ones(DOMAIN_BATCH))).to(DEVICE)
 
 
+# mixup + pseudo-labels + DANN all in one loop, like tries 25-27 but on fisher vectors
 def train_network(vectors, labelled_rows):
     # train on these labelled rows + the pseudo-labelled clips; logits of all clips, domain head
     # accuracy
+    # vars:
+    #   train_rows = labelled rows + pseudo-labelled test rows
+    #   n_batches = batches per epoch
+    #   all_params = body + both heads
+    #   opt = AdamW
+    #   sched = one-cycle: lr goes up, then down to ~0
+    #   beta_dist = Beta(alpha, alpha), where the mixup weights come from
+    #   dom_acc = domain head accuracy per epoch (should go towards 0.5)
+    #   acc_sum = sum of the domain accuracies of this epoch
+    #   perm = shuffled training rows
+    #   batch_rows = rows of one batch
+    #   lam_mix = mixup weight of every row
+    #   other_rows = the row each one gets mixed with
+    #   x_mix = mixed Fisher vectors
+    #   y_mix = mixed targets
+    #   src = labelled rows for the domain loss
+    #   tgt = test rows for the domain loss
+    #   h = output of the body for everything in the batch
+    #   lam = DANN lambda right now
+    #   dom_out = labelled / test logits after the reversal
+    #   loss_total = mask loss + domain loss
     body, mask_head, domain_head = make_network(vectors.shape[1])
     labelled_rows = torch.as_tensor(labelled_rows, device=DEVICE)
-    training_rows = torch.cat((labelled_rows, torch.as_tensor(pseudo_rows, device=DEVICE)))
-    steps = len(training_rows) // BATCH_SIZE
-    parameters = [*body.parameters(), *mask_head.parameters(), *domain_head.parameters()]
-    optimizer = torch.optim.AdamW(parameters, LEARNING_RATE, weight_decay=WEIGHT_DECAY)
+    train_rows = torch.cat((labelled_rows, torch.as_tensor(pseudo_rows, device=DEVICE)))
+    n_batches = len(train_rows) // BATCH_SIZE
+    all_params = [*body.parameters(), *mask_head.parameters(), *domain_head.parameters()]
+    opt = torch.optim.AdamW(all_params, LEARNING_RATE, weight_decay=WEIGHT_DECAY)
     # learning rate up, then down to almost 0
-    scheduler = torch.optim.lr_scheduler.OneCycleLR(optimizer, LEARNING_RATE, total_steps=EPOCHS * steps)
-    beta = torch.distributions.Beta(MIXUP_ALPHA, MIXUP_ALPHA)
-    step, domain_curve = 0, []
+    sched = torch.optim.lr_scheduler.OneCycleLR(opt, LEARNING_RATE, total_steps=EPOCHS * n_batches)
+    beta_dist = torch.distributions.Beta(MIXUP_ALPHA, MIXUP_ALPHA)
+    step, dom_acc = 0, []
 
     for _ in range(EPOCHS):
         body.train()
         mask_head.train()
-        right = 0.0
-        order = training_rows[torch.randperm(len(training_rows), device=DEVICE)]
-        for rows in order[: steps * BATCH_SIZE].split(BATCH_SIZE):
-            mix = beta.sample((BATCH_SIZE, 1)).to(DEVICE)
-            partners = rows[torch.randperm(BATCH_SIZE, device=DEVICE)]
+        acc_sum = 0.0
+        perm = train_rows[torch.randperm(len(train_rows), device=DEVICE)]
+        for batch_rows in perm[: n_batches * BATCH_SIZE].split(BATCH_SIZE):
+            lam_mix = beta_dist.sample((BATCH_SIZE, 1)).to(DEVICE)
+            other_rows = batch_rows[torch.randperm(BATCH_SIZE, device=DEVICE)]
             # mixup on the Fisher vectors and their targets
-            inputs = mix * vectors[rows] + (1 - mix) * vectors[partners]
-            targets = mix[:, 0] * targets_by_row[rows] + (1 - mix[:, 0]) * targets_by_row[partners]
-            source = labelled_rows[torch.randint(len(labelled_rows), (DOMAIN_BATCH,), device=DEVICE)]
+            x_mix = lam_mix * vectors[batch_rows] + (1 - lam_mix) * vectors[other_rows]
+            y_mix = lam_mix[:, 0] * targets_by_row[batch_rows] + (1 - lam_mix[:, 0]) * targets_by_row[other_rows]
+            src = labelled_rows[torch.randint(len(labelled_rows), (DOMAIN_BATCH,), device=DEVICE)]
             # any test clip, with or without a pseudo-label
-            target = torch.randint(LABELLED, len(vectors), (DOMAIN_BATCH,), device=DEVICE)
+            tgt = torch.randint(LABELLED, len(vectors), (DOMAIN_BATCH,), device=DEVICE)
 
-            hidden = body(torch.cat((inputs, vectors[source], vectors[target])))
+            h = body(torch.cat((x_mix, vectors[src], vectors[tgt])))
             # the DANN ramp of tries 22-27
-            strength = LAMBDA_MAX * (2 / (1 + np.exp(-10 * step / (EPOCHS * steps))) - 1)
-            domain_logits = domain_head(GradientReversal.apply(hidden[BATCH_SIZE:], strength)).squeeze(1)
-            loss = (F.binary_cross_entropy_with_logits(mask_head(hidden[:BATCH_SIZE]).squeeze(1), targets)
-                    + F.binary_cross_entropy_with_logits(domain_logits, domain_targets))
-            optimizer.zero_grad()
-            loss.backward()
-            optimizer.step()
-            scheduler.step()
+            lam = LAMBDA_MAX * (2 / (1 + np.exp(-10 * step / (EPOCHS * n_batches))) - 1)
+            dom_out = domain_head(GradientReversal.apply(h[BATCH_SIZE:], lam)).squeeze(1)
+            loss_total = (F.binary_cross_entropy_with_logits(mask_head(h[:BATCH_SIZE]).squeeze(1), y_mix)
+                    + F.binary_cross_entropy_with_logits(dom_out, domain_targets))
+            opt.zero_grad()
+            loss_total.backward()
+            opt.step()
+            sched.step()
             step += 1
-            right = right + ((domain_logits >= 0) == (domain_targets > 0.5)).float().mean().detach()
-        domain_curve.append(float(right) / steps)
+            acc_sum = acc_sum + ((dom_out >= 0) == (domain_targets > 0.5)).float().mean().detach()
+        dom_acc.append(float(acc_sum) / n_batches)
 
     body.eval()
     mask_head.eval()
     with torch.no_grad():
-        return mask_head(body(vectors)).squeeze(1).cpu().numpy(), domain_curve
+        return mask_head(body(vectors)).squeeze(1).cpu().numpy(), dom_acc
 
 
 # one network per dictionary and fold; each fold averages its three networks' logits, and the

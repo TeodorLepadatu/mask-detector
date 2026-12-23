@@ -1,6 +1,3 @@
-# try 31: link clips that continue each other, and remove each speaker's tilt
-# run: python scripts/try31_mask_detection_clip_links.py
-
 import matplotlib
 
 matplotlib.use("Agg")     # figures are saved to files, never shown in a window
@@ -175,24 +172,34 @@ def unit(x, smallest=1e-5):
     return x / x.pow(2).mean(1, keepdim=True).sqrt().clamp_min(smallest)
 
 
+# careful: despite the name this returns magnitudes, the callers take the log.
+# always 128 numbers, bigger windows just get averaged down
 def log_spectrum(x):
     # 128 log magnitudes of windowed rows of 256, 512 or 1024 samples
-    size = x.shape[1]
-    magnitude = torch.fft.rfft(x * torch.hann_window(size, device=x.device)).abs()[:, : size // 2]
-    return magnitude if size == 256 else F.avg_pool1d(magnitude[:, None], size // 256)[:, 0]
+    # vars:
+    #   n = window length (256, 512 or 1024)
+    #   mag = |fft| of the windowed rows
+    n = x.shape[1]
+    mag = torch.fft.rfft(x * torch.hann_window(n, device=x.device)).abs()[:, : n // 2]
+    return mag if n == 256 else F.avg_pool1d(mag[:, None], n // 256)[:, 0]
 
 
+# what the matcher sees next to a cut: the raw samples at a few zoom levels + spectra, nearest first
 def views(x):
     # the sound next to a cut at several zoom levels: (batch, 2048) -> (batch, 1216)
-    sharpened = x.clone()
-    sharpened[:, :-1] = x[:, :-1] - 0.95 * x[:, 1:]
-    parts = [unit(x[:, :64]), unit(x[:, :256]), unit(F.avg_pool1d(x[:, None, :768], 3)[:, 0]),
-             unit(F.avg_pool1d(x[:, None], 8)[:, 0]), unit(sharpened[:, :128])]
+    # vars:
+    #   pre_emph = x with pre-emphasis (high frequencies boosted)
+    #   feats = all the views glued together
+    #   spec = log spectrum of one window, mean removed
+    pre_emph = x.clone()
+    pre_emph[:, :-1] = x[:, :-1] - 0.95 * x[:, 1:]
+    feats = [unit(x[:, :64]), unit(x[:, :256]), unit(F.avg_pool1d(x[:, None, :768], 3)[:, 0]),
+             unit(F.avg_pool1d(x[:, None], 8)[:, 0]), unit(pre_emph[:, :128])]
     for size, first in ((256, 0), (256, 128), (512, 0), (512, 512), (1024, 0), (1024, 1024)):
-        spectrum = log_spectrum(x[:, first : first + size])
-        spectrum = torch.log(spectrum + 1e-4 * spectrum.amax(1, keepdim=True) + 1e-7)
-        parts.append((spectrum - spectrum.mean(1, keepdim=True)) / 2)
-    return torch.cat(parts, 1)
+        spec = log_spectrum(x[:, first : first + size])
+        spec = torch.log(spec + 1e-4 * spec.amax(1, keepdim=True) + 1e-7)
+        feats.append((spec - spec.mean(1, keepdim=True)) / 2)
+    return torch.cat(feats, 1)
 
 
 def layer(inputs, outputs, dropout):
@@ -324,11 +331,15 @@ class Side:
         return side
 
 
+# each clip was normalized separately, so the loudness jumps at the join -> find the gain that fits best
+# (least squares, it's just a dot product divided by a norm)
 def best_scale(fixed, scaled):
     # the loudness factor that makes fixed + factor * scaled as small as possible
     return (-(fixed * scaled).sum(1) / (scaled.pow(2).sum(1) + 1e-18)).clamp(0.15, 6.5)
 
 
+# linear prediction: speech is predictable from the last ~24 samples (vocal tract moves slowly),
+# so if the end of the left clip predicts the start of the right one, they probably belong together
 def pair_features(left, right, left_vector, right_vector):
     # left, right: Side objects of the same length, one row per candidate pair
     apply = lambda matrix, vector: (matrix @ vector[..., None])[..., 0]
@@ -492,22 +503,32 @@ def score_pairs(left_clips, right_clips):
     return pairs[0].cpu().numpy(), pairs[1].cpu().numpy(), torch.cat(scores).double().cpu().numpy()
 
 
+# a clip has at most one successor and one predecessor: if j already fits i really well, the other
+# candidates for i get less likely. repeat until it settles
 def link_probabilities(i, j, scores, left_count, right_count, share=None):
     # one-to-one matching with 'none' allowed
-    estimate, share = share is None, 0.3 if share is None else share
-    for _ in range(25 if estimate else 1):
-        weight = np.exp(np.clip(scores, -30, 30)) * share / (1 - share)
-        left_free, right_free = np.ones(len(scores)), np.ones(len(scores))
+    # vars:
+    #   fit_share = True when the share of clips with a successor is estimated
+    #   w = odds that j follows i, from the pair score
+    #   l_free = chance that clip i has no other successor
+    #   r_free = chance that clip j has no other predecessor
+    #   l_sum = competing weights per left clip
+    #   r_sum = competing weights per right clip
+    #   p_link = final link probabilities
+    fit_share, share = share is None, 0.3 if share is None else share
+    for _ in range(25 if fit_share else 1):
+        w = np.exp(np.clip(scores, -30, 30)) * share / (1 - share)
+        l_free, r_free = np.ones(len(scores)), np.ones(len(scores))
         for _ in range(30):
-            left_sum = np.bincount(i, weight * right_free, left_count)
-            right_sum = np.bincount(j, weight * left_free, right_count)
-            left_free = 1 / (1 + np.maximum(left_sum[i] - weight * right_free, 0))
-            right_free = 1 / (1 + np.maximum(right_sum[j] - weight * left_free, 0))
-        odds = weight * left_free * right_free
-        links = odds / (1 + odds)
-        if estimate:
-            share = float(np.clip(links.sum() / left_count, 0.01, 0.95))
-    return links, share
+            l_sum = np.bincount(i, w * r_free, left_count)
+            r_sum = np.bincount(j, w * l_free, right_count)
+            l_free = 1 / (1 + np.maximum(l_sum[i] - w * r_free, 0))
+            r_free = 1 / (1 + np.maximum(r_sum[j] - w * l_free, 0))
+        odds = w * l_free * r_free
+        p_link = odds / (1 + odds)
+        if fit_share:
+            share = float(np.clip(p_link.sum() / left_count, 0.01, 0.95))
+    return p_link, share
 
 
 left_vectors, right_vectors, left_sides, right_sides = prepare_clips()
@@ -579,18 +600,27 @@ def voice_numbers():
     return numbers / numbers[:, 0].std(), pitch
 
 
+# LDA: directions where linked clips (same recording) are close but different clips are far apart.
+# so the directions describe the voice / microphone, not the words
 def voice_space(links, rows):
     # links: [(left clips, right clips, weight)] -> unit vectors in which linked clips are close
-    within, total = 0.0, 0.0
+    # vars:
+    #   S_w = how much linked clips differ (= inside one recording)
+    #   tot_w = total weight, for the average
+    #   d = voice difference of the linked pairs
+    #   ev = generalized eigenvalues: total spread / within-recording spread
+    #   W = the LDA directions
+    #   proj = clips projected on the LDA directions
+    S_w, tot_w = 0.0, 0.0
     for left, right, weight in links:
-        difference = voices[left] - voices[right]
-        within, total = within + weight * difference.T @ difference / 2, total + weight * len(difference)
-    within = within / total
-    within = within + 0.02 * np.trace(within) / len(within) * np.eye(len(within))
-    ratio, directions = eigh(np.cov(voices[rows].T), within)
-    ratio, directions = ratio[::-1][:VOICE_DIRECTIONS], directions[:, ::-1][:, :VOICE_DIRECTIONS]
-    space = (voices - voices[rows].mean(0)) @ directions * np.sqrt(np.clip(1 - 1 / ratio, 0, 1))
-    return space / np.linalg.norm(space, axis=1, keepdims=True)
+        d = voices[left] - voices[right]
+        S_w, tot_w = S_w + weight * d.T @ d / 2, tot_w + weight * len(d)
+    S_w = S_w / tot_w
+    S_w = S_w + 0.02 * np.trace(S_w) / len(S_w) * np.eye(len(S_w))
+    ev, W = eigh(np.cov(voices[rows].T), S_w)
+    ev, W = ev[::-1][:VOICE_DIRECTIONS], W[:, ::-1][:, :VOICE_DIRECTIONS]
+    proj = (voices - voices[rows].mean(0)) @ W * np.sqrt(np.clip(1 - 1 / ev, 0, 1))
+    return proj / np.linalg.norm(proj, axis=1, keepdims=True)
 
 
 def voice_evidence(space, left, right, linked):
@@ -686,19 +716,30 @@ plt.close("all")
 # ------------------------------------------------------------
 # belief propagation over the links
 # ------------------------------------------------------------
+# belief propagation along chains of linked clips. with a sure link the two log-odds just add up, so
+# the surer clip wins. didn't trust this at first, that's why it's checked on the labelled clips below
 def combine(probabilities, links, rounds=30):
     # ensemble probabilities -> probabilities that also use the linked clips
+    # vars:
+    #   keep = links strong enough to use
+    #   st = 2q - 1 = how strongly a link says 'same label'
+    #   u = the clip's own log-odds from the ensemble
+    #   frm = who sends the message
+    #   to = who receives it
+    #   back = index of the message going the other way
+    #   msg = what every clip tells its neighbour (belief propagation)
+    #   bel = own log-odds + everything the neighbours say
     i, j, p = links
-    chosen = p > MIN_LINK
-    i, j, strength = i[chosen], j[chosen], np.clip(p[chosen], 0, 0.995)                # strength = 2q - 1
-    own = np.log(np.clip(probabilities, 1e-4, 1 - 1e-4) / np.clip(1 - probabilities, 1e-4, 1 - 1e-4))
-    source, target, strength = np.r_[i, j], np.r_[j, i], np.r_[strength, strength]
-    reverse = np.r_[np.arange(len(i), 2 * len(i)), np.arange(len(i))]
-    messages = np.zeros(len(source))
+    keep = p > MIN_LINK
+    i, j, st = i[keep], j[keep], np.clip(p[keep], 0, 0.995)                # strength = 2q - 1
+    u = np.log(np.clip(probabilities, 1e-4, 1 - 1e-4) / np.clip(1 - probabilities, 1e-4, 1 - 1e-4))
+    frm, to, st = np.r_[i, j], np.r_[j, i], np.r_[st, st]
+    back = np.r_[np.arange(len(i), 2 * len(i)), np.arange(len(i))]
+    msg = np.zeros(len(frm))
     for _ in range(rounds):
-        belief = own + np.bincount(target, messages, len(own))
-        messages = 2 * np.arctanh(strength * np.tanh(np.clip(belief[source] - messages[reverse], -30, 30) / 2))
-    return 1 / (1 + np.exp(-(own + np.bincount(target, messages, len(own)))))
+        bel = u + np.bincount(to, msg, len(u))
+        msg = 2 * np.arctanh(st * np.tanh(np.clip(bel[frm] - msg[back], -30, 30) / 2))
+    return 1 / (1 + np.exp(-(u + np.bincount(to, msg, len(u)))))
 
 
 def contradictions(probabilities, links, low=0.5):
@@ -793,19 +834,24 @@ write_submission(SUBMISSION_FILE, combined_test)
 # ------------------------------------------------------------
 def linked_space(name, rows):
     # voice vectors of one set's clips, averaged a little over linked neighbours
+    # vars:
+    #   emb = voice vectors (LDA space)
+    #   pos_in_set = row of each clip inside this set, -1 if it's not in it
+    #   smoothed = vectors averaged with their linked neighbours
     links = [(*sure["labelled"], 1.0)] + ([(*sure["test"], OWN_LINK_WEIGHT)] if name == "test" else [])
-    space = voice_space(links, rows)[rows]
-    position = np.full(CLIPS, -1)
-    position[rows] = np.arange(len(rows))
-    left, right = (position[side] for side in sure[name])
+    emb = voice_space(links, rows)[rows]
+    pos_in_set = np.full(CLIPS, -1)
+    pos_in_set[rows] = np.arange(len(rows))
+    left, right = (pos_in_set[side] for side in sure[name])
     for _ in range(2):
-        mixed = space.copy()
-        np.add.at(mixed, left, 0.7 * space[right])
-        np.add.at(mixed, right, 0.7 * space[left])
-        space = mixed / np.linalg.norm(mixed, axis=1, keepdims=True)
-    return space
+        smoothed = emb.copy()
+        np.add.at(smoothed, left, 0.7 * emb[right])
+        np.add.at(smoothed, right, 0.7 * emb[left])
+        emb = smoothed / np.linalg.norm(smoothed, axis=1, keepdims=True)
+    return emb
 
 
+# kmeans with a few restarts, keeps the best one
 def small_groups(space, count, restarts=10):
     return KMeans(count, n_init=restarts).fit(space).labels_
 
@@ -814,34 +860,55 @@ def averages(values, groups):
     return np.stack([values[groups == k].mean(0) for k in range(groups.max() + 1)]), np.bincount(groups)
 
 
+# learn from the labelled speakers how different one person's recordings can be (mask/no mask included)
 def person_statistics(speakers):
     # how much recordings of one labelled speaker differ (covariance of group averages), and the
     # spread of single clips
-    between, clips = [], []
+    # vars:
+    #   S_between = covariances: how much recordings of one speaker differ
+    #   S_clip = covariances of single clips
+    #   g = small-group number of each clip
+    #   g_means = average voice per small group
+    #   g_sizes = clips per small group
+    #   d = group means minus the speaker's mean
+    S_between, S_clip = [], []
     for speaker in np.unique(speakers):
         for _ in range(2):
             rows = np.flatnonzero(speakers == speaker)
             rows = np.sort(np.random.default_rng().choice(rows, min(len(rows), 300), replace=False))
-            groups = small_groups(labelled_space[rows], max(2, len(rows) // GROUP_SIZE))
-            means, sizes = averages(voice_profile[rows], groups)
-            difference = means - np.average(means, axis=0, weights=sizes)
-            between.append((difference * sizes[:, None]).T @ difference / sizes.sum() * len(sizes) / (len(sizes) - 1))
-            clips.append(np.cov(voice_profile[rows].T, bias=True))
-    return np.mean(between, axis=0), np.mean(clips, axis=0)
+            g = small_groups(labelled_space[rows], max(2, len(rows) // GROUP_SIZE))
+            g_means, g_sizes = averages(voice_profile[rows], g)
+            d = g_means - np.average(g_means, axis=0, weights=g_sizes)
+            S_between.append((d * g_sizes[:, None]).T @ d / g_sizes.sum() * len(g_sizes) / (len(g_sizes) - 1))
+            S_clip.append(np.cov(voice_profile[rows].T, bias=True))
+    return np.mean(S_between, axis=0), np.mean(S_clip, axis=0)
 
 
+# 1) small groups of similar clips, 2) join groups that differ less than two recordings of the same
+# labelled speaker do. repeated GROUPINGS times and averaged, because kmeans is random
 def find_speakers(space, profile, between, clips):
     # speaker number of every clip
-    together = np.zeros((len(space), len(space)), dtype=np.float32)
-    for number in range(GROUPINGS):
-        groups = small_groups(space, round(len(space) / GROUP_SIZE) + 2 * number)
-        means, sizes = averages(profile, groups)
-        spread = 2 * between + 2 * clips / np.median(sizes) + 0.5 * np.trace(between) / len(between) * np.eye(len(between))
-        difference = means[:, None] - means[None]
-        distance = np.sqrt(np.einsum("abi,ij,abj->ab", difference, np.linalg.inv(spread), difference))
-        people = fcluster(linkage(squareform(distance, checks=False), "ward"), SAME_PERSON, "distance")[groups]
-        together += (people[:, None] == people[None]) / GROUPINGS
-    return fcluster(linkage(squareform(1 - together, checks=False), "average"), 0.5, "distance") - 1
+    # vars:
+    #   co = how often two clips end up as the same person, over the GROUPINGS runs
+    #   run = which grouping run
+    #   g = small groups of ~60 similar clips
+    #   g_means = average voice of each group
+    #   g_sizes = clips per group
+    #   S = expected difference between two groups of the SAME person (covariance)
+    #   d = pairwise differences of the group means
+    #   dist = mahalanobis distance between groups
+    #   person = person number of every clip in this run
+    co = np.zeros((len(space), len(space)), dtype=np.float32)
+    # print(co.shape)
+    for run in range(GROUPINGS):
+        g = small_groups(space, round(len(space) / GROUP_SIZE) + 2 * run)
+        g_means, g_sizes = averages(profile, g)
+        S = 2 * between + 2 * clips / np.median(g_sizes) + 0.5 * np.trace(between) / len(between) * np.eye(len(between))
+        d = g_means[:, None] - g_means[None]
+        dist = np.sqrt(np.einsum("abi,ij,abj->ab", d, np.linalg.inv(S), d))
+        person = fcluster(linkage(squareform(dist, checks=False), "ward"), SAME_PERSON, "distance")[g]
+        co += (person[:, None] == person[None]) / GROUPINGS
+    return fcluster(linkage(squareform(1 - co, checks=False), "average"), 0.5, "distance") - 1
 
 
 start = time.time()
@@ -879,43 +946,68 @@ for speaker in sorted(np.unique(test_speakers), key=lambda k: np.median(pitch[te
 # ------------------------------------------------------------
 # tilt, votes, links
 # ------------------------------------------------------------
+# EM with two gaussians of the same width (masked / unmasked clips of one speaker).
+# the share is pulled towards 0.5 on purpose (every speaker was recorded about half masked)
 def two_curves(values):
     # averages of two bell curves of equal width fitted to one speaker's log-odds
-    middle = np.median(values)
-    low, high = values[values <= middle].mean(), values[values > middle].mean()
-    width, share, count = max(values.std() / 2, 1e-3), 0.5, len(values)
+    # vars:
+    #   med = median log-odds, to start the two means apart
+    #   mu_lo = mean of the 'no mask' bump
+    #   mu_hi = mean of the 'mask' bump
+    #   sigma = common width of both bumps
+    #   p_mask = share of the speaker's clips in the mask bump
+    #   n = number of clips of this speaker
+    #   llr = log-likelihood ratio mask vs no mask for every clip
+    #   resp = probability that each clip is in the mask bump (E step)
+    med = np.median(values)
+    # print('speaker', n, 'clips, median', med)
+    mu_lo, mu_hi = values[values <= med].mean(), values[values > med].mean()
+    sigma, p_mask, n = max(values.std() / 2, 1e-3), 0.5, len(values)
     for _ in range(200):
-        evidence = ((values - low) ** 2 - (values - high) ** 2) / (2 * width**2) + np.log(share / (1 - share))
-        masked = 1 / (1 + np.exp(-np.clip(evidence, -50, 50)))
-        share = (masked.sum() + 0.25 * count) / (1.5 * count)
-        high, low = (masked * values).sum() / masked.sum(), ((1 - masked) * values).sum() / (1 - masked).sum()
-        width = max(np.sqrt((masked * (values - high) ** 2 + (1 - masked) * (values - low) ** 2).mean()), 1e-3)
-    return low, high
+        llr = ((values - mu_lo) ** 2 - (values - mu_hi) ** 2) / (2 * sigma**2) + np.log(p_mask / (1 - p_mask))
+        resp = 1 / (1 + np.exp(-np.clip(llr, -50, 50)))
+        p_mask = (resp.sum() + 0.25 * n) / (1.5 * n)
+        mu_hi, mu_lo = (resp * values).sum() / resp.sum(), ((1 - resp) * values).sum() / (1 - resp).sum()
+        sigma = max(np.sqrt((resp * (values - mu_hi) ** 2 + (1 - resp) * (values - mu_lo) ** 2).mean()), 1e-3)
+    return mu_lo, mu_hi
 
 
+# per speaker: move the border to the middle of the two bumps (tilt), but only if the safety check
+# passes, then votes from the most similar clips of the same speaker
 def listen_to_speakers(probabilities, speakers, space, links):
     # ensemble probabilities -> probabilities without each speaker's tilt and with the votes of
     # similar clips
-    log_odds = np.log(np.clip(probabilities, 1e-4, 1 - 1e-4) / np.clip(1 - probabilities, 1e-4, 1 - 1e-4))
+    # vars:
+    #   u = log-odds of mask for every clip
+    #   border_of = each clip's speaker border (0 if not moved)
+    #   check = safety check per speaker: (share of linked pairs together, count)
+    #   mine = clips of this speaker
+    #   b = the speaker's border = middle between the two bumps
+    #   both_in = links with both clips inside this speaker
+    #   same_side = share of those links on the same side of b
+    #   vote = average vote of the VOTERS most similar clips
+    #   sim = cosine similarity between the speaker's clips
+    u = np.log(np.clip(probabilities, 1e-4, 1 - 1e-4) / np.clip(1 - probabilities, 1e-4, 1 - 1e-4))
+    # print(u.min(), u.max())
     left, right = (side[links[2] > 0.7] for side in links[:2])
-    tilts, support = np.zeros(len(log_odds)), {}
+    border_of, check = np.zeros(len(u)), {}
     for speaker in np.unique(speakers):
-        own = speakers == speaker
-        if own.sum() >= SMALLEST_SPEAKER:
-            border = np.mean(two_curves(log_odds[own]))
-            inside = own[left] & own[right]
-            together = np.mean((log_odds[left[inside]] >= border) == (log_odds[right[inside]] >= border)) if inside.any() else 1.0
-            support[speaker] = (together, int(inside.sum()))
-            if inside.sum() < BORDER_LINKS or together >= BORDER_SUPPORT:
-                tilts[own] = border
-    log_odds, votes = log_odds - tilts, np.zeros(len(log_odds))
+        mine = speakers == speaker
+        if mine.sum() >= SMALLEST_SPEAKER:
+            b = np.mean(two_curves(u[mine]))
+            both_in = mine[left] & mine[right]
+            same_side = np.mean((u[left[both_in]] >= b) == (u[right[both_in]] >= b)) if both_in.any() else 1.0
+            check[speaker] = (same_side, int(both_in.sum()))
+            if both_in.sum() < BORDER_LINKS or same_side >= BORDER_SUPPORT:
+                border_of[mine] = b
+    u, vote = u - border_of, np.zeros(len(u))
     for speaker in np.unique(speakers):
-        own = np.flatnonzero(speakers == speaker)
-        if len(own) >= SMALLEST_SPEAKER:
-            similarity = space[own] @ space[own].T
-            np.fill_diagonal(similarity, -9)
-            votes[own] = np.tanh(log_odds[own[np.argsort(-similarity, axis=1)[:, :VOTERS]]] / 2).mean(1)
-    return 1 / (1 + np.exp(-(log_odds + votes))), tilts, support
+        mine = np.flatnonzero(speakers == speaker)
+        if len(mine) >= SMALLEST_SPEAKER:
+            sim = space[mine] @ space[mine].T
+            np.fill_diagonal(sim, -9)
+            vote[mine] = np.tanh(u[mine[np.argsort(-sim, axis=1)[:, :VOTERS]]] / 2).mean(1)
+    return 1 / (1 + np.exp(-(u + vote))), border_of, check
 
 
 speaker_test, tilts, support = listen_to_speakers(ensemble_test, test_speakers, test_space, test_links)
