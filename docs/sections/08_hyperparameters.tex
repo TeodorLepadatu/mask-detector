@@ -4,9 +4,9 @@
 \label{sec:hyper}
 %=====================================================================================
 
-Tables~\ref{tab:hyper} and~\ref{tab:hyper2} list the hyperparameters of all members. The learning
-rate, batch size, optimiser, loss and mixup strength were set once; the quantities that \emph{were}
-varied, and the evidence behind each choice, follow.
+All hyperparameters are listed in Tables~\ref{tab:hyper} and~\ref{tab:hyper2}. Some of them I set once
+and never touched: the learning rate, batch size, optimiser, loss and mixup strength. The rest I did
+vary, and this section shows the evidence behind each choice.
 
 \begin{table}[t]
 \centering
@@ -66,11 +66,11 @@ of GPU memory.}
 \end{table}
 
 \subsection{Features, regularisation and training length of the CNN (tries 1--4)}
-Table~\ref{tab:cnn-configs} compares the four CNN configurations trained before mixup and SWA.
-Stronger regularisation (try 3) raised the local score but not the public score (it did raise the
-private one); the redesign of try 4 for new speakers and microphones gave the best test score on both
-parts with the \emph{lowest} local accuracy. The
-best epoch moved later as regularisation increased, a hint that longer training was needed.
+Table~\ref{tab:cnn-configs} compares the four CNN set-ups I tried before mixup and SWA. Stronger
+regularisation (try 3) raised the local score, not the public one, though it did raise the private
+one. The best test score on both parts came from try 4, redesigned for new speakers and microphones,
+and it had the \emph{lowest} local accuracy of the four. Note also how the best epoch moved later as
+regularisation grew. In hindsight that was a hint that the models wanted longer training.
 
 \begin{table}[t]
 \centering
@@ -96,9 +96,10 @@ comparable across rows, because they are measured on different clips.}
 
 \subsection{Early stopping vs.\ best epoch vs.\ SWA}
 \label{sec:hyper-swa}
-Table~\ref{tab:swa} compares three ways of choosing the final weights: early stopping, the single
-best epoch of the 200 (chosen on the held-out clips themselves, so optimistic), and the SWA average.
-SWA is as accurate as the best epoch without choosing anything on the held-out clips.
+There are three ways to pick the final weights: early stopping, the single best epoch out of 200, or
+the SWA average (Table~\ref{tab:swa}). The best-epoch numbers are a little optimistic, since that epoch
+is chosen on the very clips it is scored on. SWA matches it without choosing anything on held-out
+clips, which is why I went with SWA.
 
 \begin{table}[t]
 \centering
@@ -122,9 +123,9 @@ CNN, try 5 transformer). $^*$Chosen on the held-out clips themselves, so optimis
 \end{table}
 
 \subsection{Training length and the start of averaging (tries 7b, 10)}
-Table~\ref{tab:folds} justifies the 200 epochs: the epoch with the lowest validation loss is late in
-almost every fold (after 150 for both SincNets). Only for the CNN is the best epoch clearly better than
-SWA; for the transformer SWA is better on every fold.
+Were 200 epochs really needed? Table~\ref{tab:folds} says yes. In almost every fold the epoch with the
+lowest validation loss comes late, after epoch 150 for both SincNets. The CNN is the one member where
+the best epoch clearly beats SWA; for the transformer, SWA wins on every fold.
 
 \begin{table}[t]
 \centering
@@ -156,23 +157,25 @@ held-out accuracy (1800 clips, TTA) of that epoch and of the SWA average.}
 \label{tab:folds}
 \end{table}
 
-Try 10 trained one SincNet on \code{train.txt} for 300 epochs instead of 5 fold models: as good on
-\code{validation.txt} (0.898), but 0.768 on the public test set against 0.814 (private: 0.735 against
-0.815).
+Try 10 went the other way: one SincNet, 300 epochs on \code{train.txt}, no folds. On
+\code{validation.txt} it was just as good (0.898). On the test set it got 0.768 against 0.814 public,
+and 0.735 against 0.815 private.
 
 \subsection{Weight decay, warmup and gradient clipping}
-Weight decay was varied for the CNN ($10^{-4}$, $10^{-3}$, $5\cdot10^{-4}$;
-Table~\ref{tab:cnn-configs}), and $5\cdot10^{-4}$ was kept afterwards. The transformer's stronger
-decay, warmup and clipping are the usual stabilisers for a transformer trained from scratch.
+For the CNN I tried three weight decays ($10^{-4}$, $10^{-3}$ and $5\cdot10^{-4}$;
+Table~\ref{tab:cnn-configs}) and kept $5\cdot10^{-4}$ from then on. The transformer gets stronger decay,
+a warmup and gradient clipping. These are the standard stabilisers for a transformer trained from
+scratch, and I did not tune them further.
 
 \subsection{Ensemble weights}
 \label{sec:weights}
-In try 5 the transformer's weight in the two-model average was swept from 0 to 1
-(Figure~\ref{fig:weights}): best and flat between 0.4 and 0.6, so 0.5 was used. Later tries searched
-all weights on a 0.1 grid (Table~\ref{tab:weightgrid}). The grid optimum lowers the OOF log loss only
-slightly and often gives a member weight 0, while on the leaderboard each member added with an equal
-share raised the score; and OOF clips come from known speakers, so fitted weights are tuned to the
-wrong distribution. Equal weights were used.
+In try 5 I swept the transformer's weight in the two-model average from 0 to 1
+(Figure~\ref{fig:weights}). Anything between 0.4 and 0.6 was about equally good, so I took 0.5. Later
+tries searched all combinations on a 0.1 grid (Table~\ref{tab:weightgrid}). I still used equal weights,
+for two reasons. The grid optimum only lowers the OOF log loss slightly, and it often gives some member
+a weight of 0, while on the leaderboard every member added with an equal share had raised the score.
+More fundamentally, OOF clips come from known speakers, so weights fitted on them are tuned to the wrong
+distribution.
 
 \begin{figure}[t]
 \centering
@@ -212,10 +215,11 @@ try & weights & OOF log loss & OOF accuracy & test masked \\
 \end{table}
 
 \subsection{Decision threshold}
-The threshold stays at 0.5, which is close to optimal out of fold (0.9314 against 0.9333 at 0.53;
-Figure~\ref{fig:threshold}). The best OOF threshold, 0.53, was submitted (submission 19) and lowered the
-public score from 0.843 to 0.840 (the private score stayed at 0.836); a threshold matching the labelled class balance (about 0.6) was never
-submitted. AdaBN and DANN reduce the excess of masks without assuming a class balance.
+I kept the threshold at 0.5. Out of fold it is nearly optimal anyway: 0.9314, against 0.9333 for the
+best threshold of 0.53 (Figure~\ref{fig:threshold}). I did submit 0.53 once (submission 19). The public
+score fell from 0.843 to 0.840 and the private one stayed at 0.836. A threshold that would match the
+labelled class balance (about 0.6) I never submitted at all. AdaBN and DANN reduce the excess of masks
+without assuming anything about the class balance of the test set, which I found more defensible.
 
 \begin{figure}[t]
 \centering
@@ -227,9 +231,10 @@ clips. Right: share of test clips predicted as masked, without and with AdaBN.}
 
 \subsection{Member F: classifier, adaptation and weight}
 \label{sec:fishertuning}
-To judge member F on the test recordings without their labels, the pseudo-labelled clips are split
-into two halves, and each half is predicted by a model trained on the labelled clips and the
-\emph{other} half (``test agreement''); a model trained on a clip would trivially agree with it.
+How do you judge member F on the test recordings without their labels? My workaround: split the
+pseudo-labelled clips into two halves and predict each half with a model trained on the labelled clips
+plus the \emph{other} half. I call the result ``test agreement''. (A model would trivially agree with
+clips it was trained on, hence the split.)
 
 \begin{table}[!ht]
 \centering
@@ -252,13 +257,13 @@ an OOF accuracy of 0.934.}
 \label{tab:fisher}
 \end{table}
 
-Every version improves the ensemble on labelled clips by about the same amount
-(Table~\ref{tab:fisher}); they differ on the test recordings, where pseudo-labels and DANN both help
-and add up.
+On labelled clips, every version of F improves the ensemble by about the same amount
+(Table~\ref{tab:fisher}). The differences show up on the test recordings, where pseudo-labels and DANN
+both help, and their effects add up.
 
-\paragraph{Weight.} F was first given half weight as a precaution. The OOF accuracy rises up to a
-weight of about 1 and then levels off (Figure~\ref{fig:fisherweight}); equal weights (submission 30)
-scored highest, 0.856 against 0.853 (private 0.841 against 0.840).
+\paragraph{Weight.} As a precaution I first gave F half weight. The OOF accuracy keeps rising up to a
+weight of about 1 and then flattens (Figure~\ref{fig:fisherweight}). Equal weights (submission 30)
+scored best: 0.856 against 0.853 (private 0.841 against 0.840).
 
 \begin{figure}[t]
 \centering

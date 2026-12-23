@@ -5,21 +5,21 @@
 \label{sec:why}
 %=====================================================================================
 
-Almost every step of the project answers one of six problems. This section shows the evidence for
-each; the sections after it show what was done about it. Table~\ref{tab:problems} is the map.
+Looking back, nearly everything I tried was an answer to one of six problems. Below is the evidence
+for each; the later sections describe what I did about them, and Table~\ref{tab:problems} connects
+the two.
 
-\paragraph{Problem 1: a network trained from scratch on 9000 one-second clips overfits.} The first
-long-trained CNN reached 100\% training accuracy while its validation loss rose from 0.39 to 1.81
-(Figure~\ref{fig:try2}, Section~\ref{sec:p1}). The network memorises the training clips and becomes
-overconfident.
+\paragraph{Problem 1: from scratch, on 9000 short clips, a network overfits.} My first long training
+run reached 100\% training accuracy. Meanwhile its validation loss climbed from 0.39 to 1.81
+(Figure~\ref{fig:try2}). It had memorised the training clips and become badly overconfident.
 
-\paragraph{Problem 2: the test clips come from other speakers and other recordings.} This is the
-main problem of the project. A classifier that tries to tell two sets of clips apart from their
-average spectrum (\emph{adversarial validation}) cannot separate \code{train.txt} from
-\code{validation.txt} (AUC 0.54), but separates the labelled clips from the test clips almost
-perfectly (AUC 0.96; Figure~\ref{fig:ood}b). On a map of the clips, train and validation clips mix,
-while many test clips form regions of their own (Figure~\ref{fig:ood}a). The networks see the same
-difference in their own features (Figure~\ref{fig:ood}c).
+\paragraph{Problem 2: the test clips come from other speakers and other recordings.} This is the big
+one. I trained a classifier to tell two sets of clips apart from their average spectrum (this is
+called \emph{adversarial validation}). On \code{train.txt} versus \code{validation.txt} it is
+basically guessing, with an AUC of 0.54. Labelled versus test clips, though, it separates almost
+perfectly: AUC 0.96 (Figure~\ref{fig:ood}b). The map in Figure~\ref{fig:ood}a shows the same thing,
+with train and validation clips mixed together and whole regions holding nothing but test clips. And
+the networks themselves see the difference in their own features (Figure~\ref{fig:ood}c).
 
 \begin{figure}[!ht]
 \centering
@@ -34,12 +34,12 @@ adapted to the test audio.}
 \label{fig:ood}
 \end{figure}
 
-\paragraph{Problem 2 has a dangerous side: the test recordings look a little ``masked''.}
-Figure~\ref{fig:maskshift}a compares two differences of the average spectrum: masked minus unmasked
-clips (the effect of a mask), and test minus labelled clips (the effect of the new recordings). Both
-remove energy above about 3.5~kHz, and the two curves correlate at 0.72. A model that has learned
-``less high-frequency energy means mask'' therefore calls too many test clips masked: every member
-calls 57--62\% of them masked, against 51\% in the labelled data (Figure~\ref{fig:maskshift}b).
+\paragraph{Worse, the test recordings look slightly ``masked''.} Figure~\ref{fig:maskshift}a puts two
+spectrum differences on top of each other. One is masked minus unmasked clips, i.e.\ what a mask does.
+The other is test minus labelled clips, i.e.\ what the new recordings do. Both remove energy above
+roughly 3.5~kHz, and the curves correlate at 0.72. A model that learned ``less treble means mask'' will
+therefore over-call masks on the test set, and every member did: 57--62\% of test clips called masked,
+against 51\% in the labelled data (Figure~\ref{fig:maskshift}b).
 
 \begin{figure}[H]
 \centering
@@ -51,12 +51,12 @@ adaptation) call masked.}
 \label{fig:maskshift}
 \end{figure}
 
-\paragraph{Problem 3: local scores do not predict the test score.} Because the labelled clips share
-their speakers, a model is scored locally on voices it already knows. Every validation and
-out-of-fold accuracy is 5--10 points above the public score of the same submission
-(Figure~\ref{fig:localpublic}), and it ranks submissions badly: submission 12 matched the best
-SincNet on validation and lost 4.6 points on the public and 8.0 on the private test set. Decisions therefore needed other
-evidence: the shift itself (Figure~\ref{fig:ood}), and later a test on speakers the models have
+\paragraph{Problem 3: local scores don't predict the test score.} The labelled clips share their
+speakers, so every local score is measured on voices the model already knows. Validation and
+out-of-fold accuracies sit 5--10 points above the public score of the same submission
+(Figure~\ref{fig:localpublic}). They also rank submissions badly. Submission 12 tied the best SincNet
+on validation, then lost 4.6 points on the public test set and 8.0 on the private one. I had to find
+other evidence: first the shift itself (Figure~\ref{fig:ood}), later a test on speakers the models had
 never heard.
 
 \begin{figure}[H]
@@ -68,19 +68,19 @@ line where both would be equal.}
 \label{fig:localpublic}
 \end{figure}
 
-\paragraph{Problem 4: a single model's mistakes are its own.} Any one network, however well trained,
-makes systematic mistakes on the new recordings. Models that look at the clip in different ways
-(spectrogram, waveform, a classical description) make different mistakes, and averaging them
-cancels part of the error (Section~\ref{sec:p3} and Figure~\ref{fig:errcorr}).
+\paragraph{Problem 4: one model's mistakes are systematic.} However well a single network is trained,
+it gets the new recordings wrong in a consistent way. Models that look at a clip differently, as a
+spectrogram, as a raw waveform or through a classical description, are wrong on different clips, so
+their average cancels part of the error (Section~\ref{sec:p3}, Figure~\ref{fig:errcorr}).
 
-\paragraph{Problem 5: a new voice biases all of its clips one way.} The clearest proof needed the
-speakers. Once the labelled clips had been sorted into speakers (Section~\ref{sec:recordings}),
-models of the same kinds were trained without nine of them and tested on those nine
-(Section~\ref{sec:unseen}). The same models are right on 87--93\% of the clips of speakers they know
-but only on 68--75\% of the clips of speakers they never heard (Figure~\ref{fig:unseenspeakers}a).
-Most of the loss comes from a \emph{tilt}: one new speaker had 57\% of their clips truly masked, and
-the models called 22\% of them masked; another 52\% and 30\% (Figure~\ref{fig:unseenspeakers}b).
-For a known speaker the share called masked is close to the truth.
+\paragraph{Problem 5: a new voice pushes all of its clips one way.} Proving this needed the speakers,
+which are not given. Once I had sorted the labelled clips into speakers
+(Section~\ref{sec:recordings}), I trained the same kinds of model without nine of them and tested on
+those nine (Section~\ref{sec:unseen}). The result is striking. On speakers they know, the models are
+right 87--93\% of the time; on speakers they have never heard, 68--75\% (Figure~\ref{fig:unseenspeakers}a).
+Most of that drop is a \emph{tilt}. One new speaker had 57\% of their clips masked and the models
+called only 22\% masked; another, 52\% against 30\% (Figure~\ref{fig:unseenspeakers}b). For known
+speakers the predicted share is close to the truth.
 
 \begin{figure}[!ht]
 \centering
@@ -94,10 +94,10 @@ speaker when the speaker is new.}
 \label{fig:unseenspeakers}
 \end{figure}
 
-\paragraph{Problem 6: every clip is judged alone.} The clips were cut from longer recordings of a
-few speakers, but until submission 30 each one-second clip was judged without the others. Two
-consecutive seconds of a recording cannot differ in mask, and all clips of one speaker share their
-voice and so their tilt (Section~\ref{sec:recordings}).
+\paragraph{Problem 6: every clip is judged on its own.} The clips were cut from longer recordings of a
+handful of people. Yet up to submission 30, each second was classified in isolation. That wastes
+information: two consecutive seconds can't differ in mask, and all clips of one speaker share the same
+voice, and therefore the same tilt (Section~\ref{sec:recordings}).
 
 \begin{table}[!ht]
 \centering

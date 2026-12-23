@@ -42,28 +42,26 @@ and judged one recording at a time\\ (0.898 private, 0.911 public test accuracy;
 \maketitle
 
 \begin{abstract}
-The task is to decide, from a one-second speech recording, whether the speaker is wearing a surgical
-mask, without any pretrained model or additional data. The main problem of the project is that the
-test clips come from other speakers and other recordings than the 9000 labelled clips: a classifier
-tells labelled from test clips apart almost perfectly (AUC 0.96), the new recordings lack high
-frequencies in the same way a mask does, so every model calls too many test clips masked, and the
-same models that are right on 93\% of the clips of speakers they know are right on only 75\% of the
-clips of speakers they have never heard. This report follows the 34 submissions problem by problem.
-A residual CNN on log-mel spectrograms overfitted (0.757); augmentation that imitates other voices
-and microphones made it more robust (0.759). Models that read the clip differently (a CNN +
-transformer, two SincNets on the raw waveform) made different mistakes, and mixup with stochastic
-weight averaging ended the overfitting (0.830). Learning from the unlabelled test audio, through
-re-estimated BatchNorm statistics (AdaBN), pseudo-labels and domain-adversarial training (DANN),
-together with a fifth member on Fisher vectors, raised the five-model ensemble to 0.856 public test
-accuracy (0.841 private), 0.943 out of fold and an F1 of 0.937 on the validation set. Finally, without changing any
-model, the clips were judged together: a self-supervised network finds consecutive clips, the
-speakers are found from their voices, and each speaker's bias towards one class is removed (0.902),
-averaged over ten random speaker searches (\best{0.911} public, \best{0.898} private, 2nd place in the
-competition). This last gain relies on how the test set
-was collected (Section~\ref{sec:exploit}); the detector itself reaches 0.856. Every technique is
-explained with what it does and why it was used; the report also gives the hyperparameter studies,
-accuracy, precision, recall and F1 on the validation set, and every submitted attempt, including the
-unsuccessful ones.
+The task: decide from one second of speech whether the speaker wears a surgical mask, with no
+pretrained models and no extra data. What made it hard was not the mask but the test set. Its clips
+come from other speakers and other recordings than the 9000 labelled ones; a simple classifier tells
+the two apart with an AUC of 0.96. The new recordings also happen to lack high frequencies the way a
+masked voice does, so every model over-calls masks. And models that are right on 93\% of the clips of
+speakers they know drop to 75\% on speakers they have never heard.
+
+This report follows my 34 submissions problem by problem. A residual CNN on log-mel spectrograms
+overfitted (0.757), and augmentation imitating other voices and microphones helped only slightly
+(0.759). Models that read the clip differently, a CNN + transformer and two SincNets on the raw
+waveform, made different mistakes; with mixup and stochastic weight averaging the overfitting
+disappeared (0.830). Next came learning from the unlabelled test audio: AdaBN, pseudo-labels,
+domain-adversarial training, plus a fifth member built on Fisher vectors. That brought the five-model
+ensemble to 0.856 public (0.841 private), 0.943 out of fold and an F1 of 0.937 on the validation set.
+The last step changed no model at all. A self-supervised network finds consecutive clips, the speakers
+are recovered from their voices, and each speaker's bias towards one class is removed. Averaged over
+ten speaker searches, this reached \best{0.911} public and \best{0.898} private, good for 2nd place.
+That final gain depends on how the test set was collected (Section~\ref{sec:exploit}); the detector on
+its own is at 0.856. Along the way I explain what every technique does and why I used it, and give the
+hyperparameter studies, the validation metrics and every submitted attempt, failures included.
 \end{abstract}
 
 \tableofcontents

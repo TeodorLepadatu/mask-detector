@@ -3,24 +3,24 @@
 \section{Task, data, rules and evaluation}
 %=====================================================================================
 
-\paragraph{Task and data.} From one second of speech (16~kHz mono), decide whether the speaker wears
-a surgical mask. \code{train.txt} lists 8000 labelled clips, \code{validation.txt} 1000 and
-\code{test.txt} 3000 unlabelled clips; 51\% of the labelled clips are masked. The competition metric
-is accuracy.
+\paragraph{Task and data.} Given one second of speech (16~kHz, mono), decide whether the speaker is
+wearing a surgical mask. There are 8000 labelled clips in \code{train.txt}, 1000 in
+\code{validation.txt}, and 3000 unlabelled test clips. Just over half of the labelled clips (51\%) are
+masked. Submissions are ranked by accuracy.
 
-\paragraph{Rules.} Every model is trained from random weights on the 9000 labelled clips only: no
-pretrained network and no external data. Even the mel filterbank and the SincNet filters are written
-from scratch. The unlabelled test audio is used to adapt the models (Section~\ref{sec:testaudio}),
-but its labels were never available.
+\paragraph{Rules.} No pretrained networks and no outside data. Every model here starts from random
+weights and learns only from the 9000 labelled clips; I even wrote the mel filterbank and the SincNet
+filters myself. The unlabelled test audio \emph{is} used, to adapt the models
+(Section~\ref{sec:testaudio}), but its labels were never available to me.
 
-\paragraph{How this report is organised.} Section~\ref{sec:audio} explains the audio notions the
-report relies on (waveform, FFT, spectrogram, mel scale and others). Section~\ref{sec:problems} shows the problems of the
-project, each with the graph or measurement that proves it. Sections~\ref{sec:p1}--\ref{sec:recordings}
-follow the submissions in order: the problem, what was submitted, and every trick,
-with what it does and why it was used. Only submitted attempts are documented, including the ones that
-failed. Sections~\ref{sec:hyper}--\ref{sec:ensemble} give the hyperparameter studies, the
-validation-set metrics and the analysis of the ensemble. Table~\ref{tab:guidelines} maps the
-documentation guidelines to the report.
+\paragraph{How this report is organised.} Section~\ref{sec:audio} is background: how audio becomes
+numbers (waveform, FFT, spectrogram, mel scale). Readers who know signal processing can skip it.
+Section~\ref{sec:problems} then lays out the problems I ran into, each backed by a graph or a
+measurement. After that, Sections~\ref{sec:p1}--\ref{sec:recordings} go through the submissions in
+order. For each group I say what problem it targeted, what I submitted and how every trick works.
+Failed attempts are included; untried ideas are not. The hyperparameter studies, the validation
+metrics and the ensemble analysis come last (Sections~\ref{sec:hyper}--\ref{sec:ensemble}).
+Table~\ref{tab:guidelines} shows where each documentation requirement is covered.
 
 \begin{table}[!ht]
 \centering
@@ -34,21 +34,21 @@ tested models (at least two) & CNN, CNN + transformer, two SincNets, SVM, MLP: T
 data preprocessing and augmentation & Sections~\ref{sec:features}, \ref{sec:specaug}, \ref{sec:p2}, \ref{sec:sincnet} \\
 hyperparameter tuning, with tables and figures & Section~\ref{sec:hyper}, Tables~\ref{tab:hyper}--\ref{tab:fisher} \\
 accuracy, precision, recall, F1 on the validation set & Section~\ref{sec:validation}, Table~\ref{tab:validation} \\
-all tried approaches, also unsuccessful ones & Sections~\ref{sec:p1}--\ref{sec:recordings}, Table~\ref{tab:overview} \\
+all tried approaches, also unsuccessful ones & Sections~\ref{sec:p1}--\ref{sec:recordings}, Figure~\ref{fig:leaderboard} \\
 \bottomrule
 \end{tabularx}
 \caption{The documentation guidelines of the competition and where this report covers them.}
 \label{tab:guidelines}
 \end{table}
 
-\paragraph{Metrics.} Besides accuracy, the report gives precision, recall and F1 of the \emph{mask}
-class. Models are also compared by \emph{log loss} (binary cross-entropy), which punishes confident
-mistakes much more than hesitant ones and so rewards honest probabilities. This matters because the
-probabilities of several models are averaged.
+\paragraph{Metrics.} Besides accuracy I report precision, recall and F1, always for the \emph{mask}
+class. To compare models I also use \emph{log loss} (binary cross-entropy). It punishes a confident
+mistake far more than a hesitant one, so a model with honest probabilities scores well, and honest
+probabilities matter once several models are averaged.
 
-\paragraph{Cross-validation.} From try 4 on, the 9000 labelled clips are split into the same 5
-stratified folds in every script. Each fold model trains on 7200 clips and predicts the 1800 it never
-saw; together these give an \emph{out-of-fold} (OOF) prediction for every labelled clip, so different
-models can be compared and combined on the same clips. The validation-set scores of
-Section~\ref{sec:validation} are the OOF predictions of the 1000 \code{validation.txt} clips. The 5
-fold models are averaged to predict the test set.
+\paragraph{Cross-validation.} From try 4 onwards every script uses the same 5 stratified folds of the
+9000 labelled clips. A fold model trains on 7200 clips and predicts the other 1800. Put together, the
+five folds give an \emph{out-of-fold} (OOF) prediction for every labelled clip, so any two models can
+be compared, or combined, on exactly the same clips. The validation scores in
+Section~\ref{sec:validation} are simply the OOF predictions for the 1000 \code{validation.txt} clips.
+On the test set, the 5 fold models are averaged.

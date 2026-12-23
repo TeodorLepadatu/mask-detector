@@ -4,120 +4,110 @@
 \label{sec:audio}
 %=====================================================================================
 
-Several techniques in this report are not machine learning but classic signal processing. This
-section explains them in plain words, in the order the audio passes through them.
+A good part of this project is signal processing rather than machine learning. This section covers
+the notions the rest of the report leans on, roughly in the order the audio meets them.
 
-\paragraph{The waveform and the sampling rate.} A microphone measures how the air pressure changes
-over time. The recording stores that measurement 16\,000 times per second (16~kHz), each as a 16-bit
-integer, here rescaled to numbers between $-1$ and 1. This list of numbers is the \emph{waveform}; a
-one-second clip is 16\,000 samples. A sampling rate of 16~kHz can only represent frequencies up to half
-of it, 8~kHz (the \emph{Nyquist} frequency), so every clip contains sound from 0 to 8~kHz.
+\paragraph{The waveform and the sampling rate.} A microphone measures air pressure over time. Our
+recordings store that measurement 16\,000 times per second, as 16-bit integers, which I rescale to
+numbers between $-1$ and 1. That list of numbers is the \emph{waveform}, and one clip is 16\,000 of
+them. At 16~kHz nothing above 8~kHz can be represented (half the sampling rate, the \emph{Nyquist}
+frequency). So every clip covers 0--8~kHz.
 
-\paragraph{Frequency, pitch, harmonics and formants.} Any sound can be described as a sum of pure
-tones of different frequencies (vibrations per second, in hertz). A voiced sound such as a vowel has a
-\emph{fundamental frequency}, the rate at which the vocal folds vibrate, heard as the \emph{pitch}
-(about 85--180~Hz for men, 165--255~Hz for women), plus \emph{harmonics} at whole multiples of it. The
-shape of the mouth and throat amplifies some frequency regions, the \emph{formants}, which is what
-distinguishes an ``a'' from an ``i''. Consonants such as ``s'' or ``f'' are noise-like and carry most of
-their energy at high frequencies (above 4~kHz).
+\paragraph{Pitch, harmonics and formants.} Any sound can be written as a sum of pure tones. Vowels and
+other voiced sounds have a \emph{fundamental frequency}, the rate at which the vocal folds vibrate. We
+hear it as \emph{pitch}: roughly 85--180~Hz for men and 165--255~Hz for women. On top of it sit
+\emph{harmonics} at whole multiples. The mouth and throat amplify some regions of frequency, the
+\emph{formants}, and that is what makes an ``a'' sound different from an ``i''. Consonants like ``s''
+and ``f'' are different again: noise-like, with most of their energy above 4~kHz.
 
-\paragraph{Why a mask is audible.} A surgical mask is a thin layer of fabric in front of the mouth.
-It lets low frequencies through almost unchanged, but absorbs part of the high frequencies, roughly
-above 3--4~kHz (Figure~\ref{fig:maskshift}a). It acts like a gentle \emph{low-pass filter}: the speech
-sounds slightly muffled. The detector therefore has to notice a small loss of high-frequency energy,
-while the voice, the words and the microphone change much more from clip to clip.
+\paragraph{Why a mask is audible at all.} A surgical mask is a thin layer of fabric. Low frequencies
+pass through it almost untouched; part of the energy above 3--4~kHz is absorbed
+(Figure~\ref{fig:maskshift}a). In other words it behaves like a gentle \emph{low-pass filter}, and the
+voice comes out a bit muffled. That is a small effect. Voice, words and microphone all change the
+sound far more from one clip to the next, and the detector has to look past all of them.
 
 \paragraph{Frames and windows.} Speech changes every few tens of milliseconds, so it is analysed in
-short, overlapping pieces called \emph{frames}: here 64~ms long (1024 samples), one every 10~ms. Each
-frame is multiplied by a \emph{window}, a bell-shaped curve that fades the frame in and out, so that
-the hard cut at its edges does not add frequencies that are not in the sound.
+short overlapping pieces, \emph{frames}. Mine are 64~ms long (1024 samples), one every 10~ms. Before
+analysis each frame is multiplied by a \emph{window}, a bell-shaped curve that fades it in and out;
+cutting it abruptly would add frequencies that were never in the sound.
 
-\paragraph{The Fourier transform (FFT) and the spectrum.} The Fourier transform rewrites a frame as
-the sum of pure tones it contains: for every frequency, how strong it is (the \emph{magnitude}) and
-where its wave starts (the \emph{phase}). The FFT (fast Fourier transform) is the standard fast way
-to compute it. A frame of 1024 samples gives 513 frequency \emph{bins}, spaced 15.6~Hz apart. The
-squared magnitudes form the \emph{power spectrum}: how much energy the frame has at each frequency.
-The phase is discarded, because it hardly affects how speech sounds.
+\paragraph{The Fourier transform (FFT) and the spectrum.} The Fourier transform takes a frame and tells
+you which pure tones it contains: for every frequency, how strong it is (\emph{magnitude}) and where
+its wave starts (\emph{phase}). The FFT is just the fast algorithm for it. A 1024-sample frame gives
+513 frequency \emph{bins}, 15.6~Hz apart. Squaring the magnitudes gives the \emph{power spectrum}, the
+energy at each frequency. I throw the phase away; it barely affects how speech sounds.
 
-\paragraph{The spectrogram.} Putting the spectra of all frames side by side gives the
-\emph{spectrogram}: an image with time on the horizontal axis, frequency on the vertical axis and
-energy as brightness (Figure~\ref{fig:specaug}). Harmonics appear as horizontal stripes, formants as
-bright bands, consonants as bursts at the top. This image is the input of members A and B.
+\paragraph{The spectrogram.} Lay the spectra of all frames side by side and you get a
+\emph{spectrogram}: time runs left to right, frequency bottom to top, and brightness is energy
+(Figure~\ref{fig:specaug}). Harmonics show up as horizontal stripes and formants as bright bands,
+while consonants appear as bursts near the top. Members A and B take this image as input.
 
-\paragraph{The mel scale and the log-mel spectrogram.} Human hearing distinguishes low frequencies
-finely (100 from 150~Hz) and high frequencies only coarsely (6000 from 6050~Hz sound the same). The
-\emph{mel scale} spaces frequencies the way hearing does: almost evenly up to about 1~kHz, then more and
-more widely. A \emph{mel filterbank} is a set of overlapping triangular bands spaced on this scale; the
-energy of the spectrum in each band is summed, which turns 513 bins into 128 mel bands. Finally the
-logarithm is taken. \emph{Why the logarithm:} loudness is perceived roughly on a logarithmic scale
-(decibels), and a filter such as a mask \emph{multiplies} the energy at each frequency by a factor,
-which the logarithm turns into a simple \emph{subtraction}. A muffled clip is then the same image with
-the top rows a little darker.
+\paragraph{The mel scale and the log-mel spectrogram.} Our ears are picky about low frequencies and
+sloppy about high ones. 100~Hz and 150~Hz sound clearly different; 6000~Hz and 6050~Hz do not. The
+\emph{mel scale} spaces frequencies the way hearing does, nearly evenly up to about 1~kHz and then more
+and more widely. A \emph{mel filterbank} is a row of overlapping triangular bands placed on this scale.
+Summing the spectrum inside each band turns 513 bins into 128 mel bands, and then I take the logarithm.
+The logarithm is there for two reasons. Loudness is perceived roughly logarithmically (that is what
+decibels are). More usefully, a filter such as a mask \emph{multiplies} the energy at each frequency
+by some factor, and after the logarithm that becomes a plain subtraction: a muffled clip is the same
+image with its top rows a little darker.
 
-\paragraph{Decibels and loudness (RMS).} The decibel is a logarithmic unit of energy: $+10$~dB means
-ten times the power, and a change of 1--3~dB is barely audible. The loudness of a whole clip is
-measured by its \emph{RMS} (root mean square, the typical size of the samples). It depends on the
-distance to the microphone and its gain, not on the mask, so it is removed: each spectrogram has its
-average log energy subtracted, and each waveform is divided by its RMS.
+\paragraph{Decibels and RMS loudness.} The decibel is a logarithmic unit: $+10$~dB is ten times the
+power, and changes of 1--3~dB are barely audible. A clip's overall loudness is measured by its
+\emph{RMS} (root mean square, roughly the typical size of its samples). Loudness depends on how far the
+speaker sat from the microphone and on its gain, not on the mask. So I remove it: spectrograms have
+their average log energy subtracted, waveforms are divided by their RMS.
 
-\paragraph{Microphones and rooms as filters.} Every microphone, sound card and room also filters the
-sound: some are brighter, some duller, some boost a few frequency regions. On the log spectrogram this
-adds a smooth curve across the frequencies, the same for the whole recording. This is why recordings
-from another microphone can look like a mask, and why the tilt/EQ augmentation adds random curves of
-exactly this kind.
+\paragraph{Equalisation (EQ), and why microphones matter.} An \emph{equaliser} is a tone control. It
+raises or lowers chosen frequency ranges (more bass, less treble), and its effect is a \emph{gain
+curve}: how many decibels are added at each frequency. Microphones, sound cards and rooms all act as
+fixed, unintended equalisers, some brighter, some duller, some with bumps. On a log spectrogram such a
+curve is simply added to every frame of the recording. This turned out to matter a lot: a duller
+microphone looks a bit like a mask, which is one of the main problems of this project
+(Section~\ref{sec:problems}). It is also why the curve is easy to fake during training (the tilt/EQ
+augmentation).
 
-\paragraph{Equalisation (EQ).} An \emph{equaliser} is the tone control of a sound system: it raises or
-lowers the level of chosen frequency ranges (more bass, less treble). Its effect is described by a
-\emph{gain curve}, the number of decibels added at every frequency. A microphone or a room behaves like
-a fixed, unintentional equaliser. On a log spectrogram an equaliser is simply its gain curve added to
-every frame, which is what makes it easy to imitate during training.
-
-\paragraph{DC offset.} Some recordings are shifted slightly up or down, so that the waveform does not
-oscillate around zero. This constant (``DC'', 0~Hz) part carries no speech; it is removed by
-subtracting the clip's mean sample before anything else.
+\paragraph{DC offset.} Some recordings sit slightly above or below zero instead of oscillating around
+it. This constant part (``DC'', 0~Hz) carries no speech, so the clip's mean is subtracted first.
 
 \paragraph{Band-pass filters and the sinc function.} A \emph{band-pass filter} keeps the frequencies
-between a lower and an upper cutoff and removes the rest. Applied to a waveform, it is a
-\emph{convolution}: each output sample is a weighted sum of the nearby input samples, and the list of
-weights (the filter's \emph{taps}) determines which frequencies pass. For an ideal band-pass filter
-these weights follow the \emph{sinc} function, a wave that fades out on both sides. SincNet's first
-layer is 80 such filters, each fully determined by its two cutoffs, so the network learns its own
-filterbank instead of the fixed mel bands.
+between a lower and an upper cutoff and removes everything else. On a waveform it is a
+\emph{convolution}: each output sample is a weighted sum of nearby input samples, and the weights (the
+filter's \emph{taps}) decide what passes. For an ideal band-pass filter the taps follow the
+\emph{sinc} function, a wave that dies out on both sides. SincNet's first layer is 80 of these, and
+each one is fully described by its two cutoffs.
 
-\paragraph{Resampling and speed changes.} Playing a clip faster raises its pitch and shortens it,
-like a speaker with a higher voice who talks faster. To do this, the waveform is read at new,
-in-between positions (\emph{resampling}). Guessing values between samples blurs the highest
-frequencies, exactly where the mask cue lies, so the waveform is first \emph{upsampled} to four times
-the sampling rate with the FFT (which adds the in-between samples without blurring) and only then
-read at the new positions.
+\paragraph{Resampling and speed changes.} Playing a clip 5\% faster shortens it and raises its pitch,
+much like a different speaker with a higher voice. Technically, the waveform is read at new positions
+between the existing samples (\emph{resampling}). The naive way to guess those in-between values blurs
+the top frequencies, which is exactly where the mask shows. My workaround is to \emph{upsample} with the
+FFT to four times the sampling rate first, which adds in-between samples without blurring, and only
+then read the new positions.
 
-\paragraph{Cepstra and MFCCs.} The shape of a spectrum (where its energy lies, from dull to bright)
-can be summarised by a few numbers: take the log band energies of a frame and describe them as a sum
-of cosine waves across the frequency axis (a \emph{cosine transform}). The first numbers capture the
-overall slope and broad bumps, later ones finer detail. Computed on mel bands these are the classic
-\emph{MFCCs}; member F computes them on equal-width bands, so that the high frequencies keep their
-detail. Their changes from frame to frame (\emph{deltas}) describe how the sound moves.
+\paragraph{Cepstra and MFCCs.} A spectrum's overall shape, dull or bright, flat or bumpy, can be
+summarised in a few numbers. Take the log band energies of a frame and express them as a sum of
+cosine waves along the frequency axis (a \emph{cosine transform}). The first few coefficients describe
+the slope and the broad bumps; later ones add detail. Done on mel bands, these are the familiar
+\emph{MFCCs}. Member F does it on equal-width bands instead, so the high frequencies keep their
+resolution. Frame-to-frame differences (\emph{deltas}) add how the sound is moving.
 
-\paragraph{Linear prediction.} In speech, each sample can be predicted well from the few dozen
-samples before it, because the vocal tract changes slowly. Linear prediction fits these weights on a
-short piece of a clip. Try 31 uses it to check whether two clips join: at a true join, the end of one
-clip still predicts the start of the next; at a wrong one, the prediction fails.
+\paragraph{Linear prediction.} The vocal tract moves slowly compared to the sampling rate, so each
+speech sample can be predicted quite well from the few dozen before it. Linear prediction fits those
+weights on a short stretch of audio. Try 31 uses this to test whether two clips belong together: at a
+real join the end of one clip still predicts the start of the next, and at a fake join the prediction
+breaks down.
 
 \paragraph{The full preprocessing, step by step.} For the spectrogram members (A, B):
 \begin{enumerate}
-  \item read the WAV file and scale the 16-bit integers to $[-1, 1)$; cut or pad the clip to exactly
-  16\,000 samples so that every input has the same size;
-  \item cut it into frames of 1024 samples (64~ms), one every 160 samples (10~ms), 101 frames per clip,
-  each multiplied by a Hann window;
-  \item FFT of every frame, squared magnitudes: a power spectrum of 513 bins per frame;
-  \item sum the bins into 128 mel bands between 0 and 8~kHz and take the logarithm: a $128 \times 101$
-  log-mel image;
-  \item subtract the clip's average log energy (removes the loudness);
-  \item standardise every band with its mean and spread over the training clips of the fold, so all
-  rows of the image have a similar range.
+  \item read the WAV file, scale it to $[-1, 1)$, and cut or pad it to exactly 16\,000 samples;
+  \item split it into 101 frames of 1024 samples (64~ms), one every 160 samples (10~ms), each with a
+  Hann window;
+  \item FFT every frame and square the magnitudes (513 bins per frame);
+  \item sum into 128 mel bands between 0 and 8~kHz and take the log, giving a $128 \times 101$ image;
+  \item subtract the clip's average log energy, which removes its loudness;
+  \item standardise every band with its mean and spread over the fold's training clips.
 \end{enumerate}
-During training, the augmentation (tilt/EQ, time stretch, frequency warp, SpecAugment) is applied to
-this image on the GPU. Tries 1--3 used 512-sample frames and 64 bands. For the waveform members (C, D)
-the preprocessing is shorter: remove the DC offset and divide by the RMS, and the 16\,000 samples go
-straight into the network, whose first layer does the frequency analysis itself.
-
+Augmentation (tilt/EQ, time stretch, frequency warp, SpecAugment) is then applied to this image on the
+GPU, during training only. Tries 1--3 used 512-sample frames and 64 bands. The waveform members (C, D)
+need much less: remove the DC offset, divide by the RMS, done. Their first layer does the frequency
+analysis itself.

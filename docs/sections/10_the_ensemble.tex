@@ -4,9 +4,9 @@
 \label{sec:ensemble}
 %=====================================================================================
 
-The final detector (submission 30) averages the probabilities of the five members with equal weights
-and calls a clip masked if the average is at least 0.5. Each of A--D is itself the average of 5 fold
-models (with AdaBN) over 7 TTA views; F averages 15 networks. Table~\ref{tab:final} lists the members.
+The final detector (submission 30) averages the probabilities of its five members with equal weights
+and calls a clip masked at 0.5 or above. Each of A--D is itself an average, over 5 fold models (with
+AdaBN) and 7 TTA views. F averages 15 networks. Table~\ref{tab:final} lists them.
 
 \begin{table}[!ht]
 \centering
@@ -29,13 +29,14 @@ ensemble, $\tfrac15$ each (submission 30) &                        & \best{0.942
 \end{table}
 
 \subsection{Why averaging helps here}
-Adding copies of similar models only averages away their independent errors; the errors they share
-remain. Only members that make \emph{different} mistakes reduce those, which is why very different
-models were combined, and why a weaker but different member can be worth more than a better copy of
-an existing one. Figure~\ref{fig:errcorr} confirms it: the out-of-fold errors correlate highly within
-the two families (0.45 for A--B, 0.56 for C--D) but only 0.19--0.25 between them, and member F is the
-most independent (0.16--0.19 with every other member). Out of fold, all five members agree on 68\% of
-the clips; on the test set only on 60\%, so the ensemble has the most to offer on new speakers.
+Adding more copies of similar models only averages away the errors they don't share. The shared ones
+stay. You need members that are wrong on \emph{different} clips, and that is why I combined such
+different models, and why a weaker but different member can be worth more than a better copy of an
+existing one. Figure~\ref{fig:errcorr} shows this in numbers. Within each family the out-of-fold errors
+correlate strongly (0.45 for A--B, 0.56 for C--D); across families only 0.19--0.25. F is the most
+independent of all, at 0.16--0.19 with every other member. One more number I find telling: all five
+members agree on 68\% of the labelled clips but on only 60\% of the test clips. On new speakers the
+ensemble has more to offer.
 
 \begin{figure}[t]
 \centering
@@ -56,9 +57,10 @@ the clips; on the test set only on 60\%, so the ensemble has the most to offer o
 \end{figure}
 
 \subsection{Is every member needed?}
-Table~\ref{tab:loo} removes one member at a time: every four-model subset is worse out of fold.
-Removing F costs most, although it is one of the weakest members alone. Removing the CNN costs least,
-but it was kept: keeping only the two SincNets (submission 15) had cost 1.7 points on the test set.
+Table~\ref{tab:loo} removes one member at a time, and every four-model subset is worse out of fold.
+Dropping F hurts most, despite F being one of the weakest members alone. Dropping the CNN hurts least.
+I kept it anyway, because the last time I dropped the spectrogram models (submission 15, the two
+SincNets only) the test score fell by 1.7 points.
 
 \begin{table}[t]
 \centering

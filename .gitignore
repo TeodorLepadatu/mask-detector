@@ -232,3 +232,4 @@ docs/*.out
 docs/*.toc
 docs/*.synctex.gz
 docs/*.log
+docs/report_overleaf.zip

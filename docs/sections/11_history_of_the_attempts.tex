@@ -16,45 +16,48 @@ competition) and on the private part (about 2100 clips, used for the final ranki
 
 \paragraph{What worked.}
 \begin{itemize}
-  \item \textbf{Combining different architectures}: +1.1 points for the transformer, +3.0 for the
-  SincNet, +1.0 for the attention SincNet.
-  \item \textbf{Mixup + SWA + a long schedule} ended the overfitting of every architecture.
-  \item \textbf{5 fold models instead of one}: 0.814 against 0.768 for the same recipe.
-  \item \textbf{Learning from the test audio}: AdaBN, pseudo-labels for D and DANN for D and C took the
-  same four architectures from 0.830 to 0.852.
-  \item \textbf{A member that works differently}: Fisher vectors with a network, weaker alone, raised
+  \item Combining architectures that read the clip differently. The transformer added 1.1 points, the
+  SincNet 3.0 and the attention SincNet another 1.0.
+  \item Mixup with SWA and a long schedule, which ended the overfitting for every architecture.
+  \item Five fold models instead of one model on more data: 0.814 against 0.768 with the same recipe.
+  \item Learning from the test audio. AdaBN, pseudo-labels for D and DANN for C and D took the same
+  four architectures from 0.830 to 0.852.
+  \item A member that works differently. The Fisher-vector network is weaker on its own, yet it lifted
   the ensemble to 0.856.
-  \item \textbf{Judging one speaker at a time}: removing each speaker's tilt, with votes and links,
-  0.856 $\to$ 0.902; ten averaged speaker searches and a second round, 0.911.
+  \item Above all, judging one speaker at a time: 0.856 to 0.902 with tilt removal, votes and links,
+  and 0.911 after averaging ten speaker searches.
 \end{itemize}
 
 \paragraph{What did not.}
 \begin{itemize}
-  \item Longer single-model training (0.730 public, 0.736 private).
-  \item Choosing by validation score: try 10 was as good as the best SincNet on validation and much
-  worse on the test set.
-  \item Attention inside the SincNet alone (0.813 against 0.814); it helped only as an extra member.
-  \item Adapting every member: pseudo-labels for C, and DANN alone for the spectrogram models
-  (pseudo-labels for A were dropped on the public score, but helped on the private part).
+  \item Training a single model for longer (0.730 public, 0.736 private).
+  \item Trusting the validation score. Try 10 matched the best SincNet there and was far worse on the
+  test set.
+  \item Attention inside the SincNet, as a model on its own (0.813 against 0.814). It only paid off as
+  an extra ensemble member.
+  \item Adapting every member. Pseudo-labels for C and DANN alone for the spectrogram models did not
+  help. (Pseudo-labels for A were dropped because of the public score, but helped on the private part.)
   \item Moving the decision threshold (submission 19).
-  \item An SVM on the Fisher vectors (submission 28): the network that replaced it coped better with
-  the test recordings.
+  \item The SVM on Fisher vectors (submission 28); the network that replaced it handled the test
+  recordings better.
 \end{itemize}
 
 \subsection{The private leaderboard}
 \label{sec:private}
-The project finished \textbf{2nd}. The private part of the test set is more than twice as large as the
-public part, so it judges the steps more reliably. It confirms every large step: the different
-architectures (0.750 $\to$ 0.828), the adaptation to the test audio (0.828 $\to$ 0.840) and the speaker
-step (0.841 $\to$ 0.898), and it confirms that one model trained on more data generalises much worse
-than five fold models (submission 12: 0.735). Private scores are 0.7--1.5 points below public ones from
-submission 16 on, so the public part happened to be slightly easier. Some small decisions taken on the
-public score were wrong on the private part, all within the public noise of about $\pm1.25$ points:
+The project finished \textbf{2nd}. The private part of the test set is more than twice the size of the
+public part, so it is the better judge of each step, and it is reassuring that every large step holds
+up there. Different architectures: 0.750 to 0.828. Adapting to the test audio: 0.828 to 0.840. The
+speaker step: 0.841 to 0.898. It also confirms, quite brutally, that one model on more data generalises
+much worse than five fold models (submission 12 scored 0.735). From submission 16 on, private scores are
+0.7--1.5 points below public ones, so the public part just happened to be a bit easier.
+
+Some smaller decisions I took on the public score turn out wrong on the private part. All of them are
+within the public noise of about $\pm1.25$ points:
 \begin{itemize}
-  \item Stronger regularisation (submission 3) did help: 0.780 against 0.750.
-  \item Pseudo-labels for A (submission 25) gave the best private score before the speaker step (0.844),
-  but were dropped because of their public score.
-  \item Member F barely moved the private score (0.840 $\to$ 0.841).
-  \item The second round of tilt and votes (submission 34) cost 3 of 2100 clips: submission 33 has the
-  best private score, 0.898.
+  \item stronger regularisation (submission 3) did help after all, 0.780 against 0.750;
+  \item pseudo-labels for A (submission 25) gave the best private score before the speaker step
+  (0.844), and I had dropped them;
+  \item member F barely moved the private score (0.840 to 0.841);
+  \item the second round of tilt and votes (submission 34) cost 3 of 2100 clips, so my best private
+  score is submission 33's 0.898.
 \end{itemize}
