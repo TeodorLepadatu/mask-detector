@@ -1,6 +1,6 @@
 # Scripts
 
-One plain Python script per try. Each starts with a one-line summary of the try and the command that runs it. The code is explained by short comments next to the lines they describe.
+One plain Python script per try; the table below says what each one writes and which tries it needs first. The code is explained by comments next to the lines they describe, and the audio functions start with a short "vars:" list of what their variables mean.
 
 The notebooks the tries were run in are in [`notebooks/`](../notebooks/), with their outputs. Every submission file is in [`submissions/`](../submissions/), and that is where the scripts and notebooks write them. Below the list of scripts, this file explains [what each submission tried to solve](#what-each-submission-tried-to-solve) and [how the tricks work](#the-tricks-and-how-they-work). The formulas and all the numbers, including the private leaderboard scores, are in [`docs/submissions.md`](../docs/submissions.md).
 
